@@ -12,7 +12,7 @@ If you are using an AI coding agent with this repository, point it to [`AGENTS.m
 
 ## Quick Start (MCP Client Configuration)
 
-Only `RING0_API_KEY` is required. The server targets `https://api.ring0.run` and `https://on.ring0.run` by default (override optionally with `RING0_API_URL` and `RING0_EDGE_URL`).
+Only `RING0_API_KEY` is required.
 
 ```json
 {

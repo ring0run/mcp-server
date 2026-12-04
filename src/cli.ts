@@ -2,9 +2,7 @@
 /**
  * ring0-mcp: Zero-dependency MCP stdio server binary for ring0.run.
  *
- * Configuration via CLI flags or environment variables:
- *   --api-url / RING0_API_URL   (default: https://api.ring0.run)
- *   --edge-url / RING0_EDGE_URL (default: https://on.ring0.run)
+ * Configuration via CLI flag or environment variable:
  *   --api-key / RING0_API_KEY
  */
 
@@ -22,7 +20,7 @@ function parseArgs(argv: string[]): Ring0McpServerOptions {
       opts.apiKey = argv[++i];
     } else if (arg === "--help" || arg === "-h") {
       process.stderr.write(
-        "Usage: ring0-mcp [--api-url URL] [--edge-url URL] [--api-key KEY]\n" +
+        "Usage: ring0-mcp [--api-key KEY]\n" +
           "Speaks Model Context Protocol (MCP) JSON-RPC 2.0 over stdio.\n",
       );
       process.exit(0);
