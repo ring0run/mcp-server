@@ -1,0 +1,7 @@
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+.test-dist/
+.DS_Store

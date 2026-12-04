@@ -1,0 +1,54 @@
+{
+  "name": "@ring0/mcp-server",
+  "version": "0.1.0",
+  "description": "Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for ring0.run microVMs.",
+  "homepage": "https://ring0.run",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ring0run/mcp-server.git"
+  },
+  "type": "module",
+  "main": "./dist/server.js",
+  "types": "./dist/server.d.ts",
+  "bin": {
+    "ring0-mcp": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    }
+  },
+  "files": [
+    "dist",
+    "AGENTS.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node ./dist/cli.js",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.json && tsc -p tsconfig.test.json && node --test .test-dist/tests/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  },
+  "keywords": [
+    "ring0",
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "sandbox",
+    "microvm",
+    "typescript"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  }
+}
