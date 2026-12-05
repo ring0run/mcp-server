@@ -6,6 +6,9 @@
 export const DEFAULT_API_URL = "https://api.ring0.run";
 export const DEFAULT_EDGE_URL = "https://on.ring0.run";
 
+/** Command timeout the API applies when `ExecRequest.timeout_secs` is omitted or 0. */
+const SERVER_DEFAULT_EXEC_TIMEOUT_SECS = 60;
+
 export type SandboxSize = "micro" | "small" | "default" | "large" | "xlarge";
 export type SandboxState = "creating" | "running" | "hibernated" | "stopped" | "error";
 export type OutboundMode = "open" | "deny" | "allow";
@@ -76,7 +79,8 @@ export interface SecretFileSpec {
 export interface SecretFileView {
   path: string;
   mode: number;
-  size_bytes: number;
+  /** Always `true`: secret file contents are never returned after write. */
+  redacted: boolean;
 }
 
 export interface CreateSandboxRequest {
@@ -497,7 +501,10 @@ export interface AuditLogRecord {
 }
 
 export interface AuditLogsQuery {
+  /** Page size (server default 50, max 200). */
   limit?: number;
+  /** Number of newest entries to skip. */
+  offset?: number;
   sandbox_id?: string;
   action?: string;
 }
@@ -518,18 +525,17 @@ export interface ConsoleOrgSummary {
 }
 
 export interface ConsoleResourceCounts {
-  sandboxes?: number;
-  running_sandboxes?: number;
-  hibernated_sandboxes?: number;
-  stopped_sandboxes?: number;
-  secrets?: number;
-  environments?: number;
-  snapshots?: number;
-  schedules?: number;
-  webhooks?: number;
-  api_keys?: number;
-  ssh_keys?: number;
-  pending_approvals?: number;
+  sandboxes_total: number;
+  running: number;
+  hibernated: number;
+  stopped: number;
+  secrets: number;
+  environments: number;
+  snapshots: number;
+  schedules: number;
+  webhooks: number;
+  api_keys: number;
+  ssh_keys: number;
   [key: string]: unknown;
 }
 
@@ -537,7 +543,8 @@ export interface ConsoleBillingSummary {
   credits_remaining_usd: number;
   current_burn_rate_usd_per_hr: number;
   free_tier_weekly_used_secs?: number;
-  free_tier_weekly_limit_secs?: number;
+  /** `null` on paid plans without a weekly free-tier cap. */
+  free_tier_weekly_limit_secs?: number | null;
   [key: string]: unknown;
 }
 
@@ -615,7 +622,10 @@ export interface GitHubActionsJob {
 }
 
 export interface ListGhaJobsQuery {
+  /** Page size (server default 50, max 200). */
   limit?: number;
+  /** Number of newest jobs to skip. */
+  offset?: number;
 }
 
 export interface GitHubActionsJobDetail extends GitHubActionsJob {
@@ -673,6 +683,8 @@ export interface UpdateGitHubActionsIntegrationRequest {
 
 export interface UpdateGitHubActionsIntegrationResponse {
   integration: GitHubActionsIntegration;
+  /** New one-time webhook signing secret, present only when `rotate_webhook_secret` was requested. */
+  webhook_secret?: string;
 }
 
 export interface DeleteGitHubActionsIntegrationResponse {
@@ -747,6 +759,21 @@ function stripUndefined(obj: Record<string, unknown>): Record<string, unknown> {
     }
   }
   return out;
+}
+
+/**
+ * The API serves GitHub Actions integration views flattened at the top level
+ * (`{ id, name, ..., webhook_secret }` or `{ id, name, ..., jobs }`), while the SDK exposes
+ * the documented `{ integration, ... }` envelope. Accepts either form and returns the
+ * integration view without the envelope-level `webhook_secret` and `jobs` fields.
+ */
+function unwrapGhaIntegration(data: Record<string, unknown>): GitHubActionsIntegration {
+  const nested = data.integration;
+  if (nested !== null && typeof nested === "object" && !Array.isArray(nested)) {
+    return nested as GitHubActionsIntegration;
+  }
+  const { webhook_secret: _webhookSecret, jobs: _jobs, ...integration } = data;
+  return integration as GitHubActionsIntegration;
 }
 
 function encodeBase64(data: Uint8Array | ArrayBuffer): string {
@@ -1109,9 +1136,15 @@ export class Ring0Client {
       stdin: req.stdin,
       max_output_bytes: req.max_output_bytes,
     });
-    const timeoutMs =
+    // The server applies SERVER_DEFAULT_EXEC_TIMEOUT_SECS when timeout_secs is omitted or 0, so the
+    // client request timeout always needs headroom over the effective server-side command timeout.
+    const serverTimeoutSecs =
       typeof req.timeout_secs === "number" && req.timeout_secs > 0
-        ? Math.max(this.timeoutMs, (req.timeout_secs + 15) * 1000)
+        ? req.timeout_secs
+        : SERVER_DEFAULT_EXEC_TIMEOUT_SECS;
+    const timeoutMs =
+      this.timeoutMs > 0
+        ? Math.max(this.timeoutMs, (serverTimeoutSecs + 15) * 1000)
         : this.timeoutMs;
 
     return this._request<ExecResponse>("POST", `/sandboxes/${encodeURIComponent(id)}/commands`, {
@@ -1516,6 +1549,7 @@ export class Ring0Client {
       {
         query: {
           limit: query.limit,
+          offset: query.offset,
           sandbox_id: query.sandbox_id,
           action: query.action,
         },
@@ -1556,19 +1590,30 @@ export class Ring0Client {
       runner_version: req.runner_version,
       auto_terminate_on_complete: req.auto_terminate_on_complete,
     });
-    return this._request<CreateGitHubActionsIntegrationResponse>(
+    const data = await this._request<Record<string, unknown>>(
       "POST",
       "/integrations/github-actions",
       { body: payload },
     );
+    const integration = unwrapGhaIntegration(data);
+    return {
+      integration,
+      webhook_url:
+        typeof data.webhook_url === "string" ? data.webhook_url : (integration.webhook_url ?? ""),
+      webhook_secret: typeof data.webhook_secret === "string" ? data.webhook_secret : "",
+    };
   }
 
   /** GET /api/v1/integrations/github-actions/{id} */
   async getGitHubActionsIntegration(id: string): Promise<GetGitHubActionsIntegrationResponse> {
-    return this._request<GetGitHubActionsIntegrationResponse>(
+    const data = await this._request<Record<string, unknown>>(
       "GET",
       `/integrations/github-actions/${encodeURIComponent(id)}`,
     );
+    return {
+      integration: unwrapGhaIntegration(data),
+      jobs: Array.isArray(data.jobs) ? (data.jobs as GitHubActionsJob[]) : [],
+    };
   }
 
   /** PATCH /api/v1/integrations/github-actions/{id} */
@@ -1594,11 +1639,16 @@ export class Ring0Client {
       runner_version: req.runner_version,
       auto_terminate_on_complete: req.auto_terminate_on_complete,
     });
-    return this._request<UpdateGitHubActionsIntegrationResponse>(
+    const data = await this._request<Record<string, unknown>>(
       "PATCH",
       `/integrations/github-actions/${encodeURIComponent(id)}`,
       { body: payload },
     );
+    const res: UpdateGitHubActionsIntegrationResponse = { integration: unwrapGhaIntegration(data) };
+    if (typeof data.webhook_secret === "string") {
+      res.webhook_secret = data.webhook_secret;
+    }
+    return res;
   }
 
   /** DELETE /api/v1/integrations/github-actions/{id} */
@@ -1627,6 +1677,7 @@ export class Ring0Client {
       {
         query: {
           limit: query.limit,
+          offset: query.offset,
         },
       },
     );

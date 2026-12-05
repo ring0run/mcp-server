@@ -17,8 +17,18 @@ export const SERVER_INFO = {
   version: "0.1.0",
 } as const;
 
-export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"] as const;
-export const DEFAULT_PROTOCOL_VERSION = "2024-11-05" as const;
+/**
+ * Initialize-handshake protocol revisions this server implements, newest first.
+ * A client requesting any other version is answered with the newest one, as the
+ * MCP lifecycle specification requires.
+ */
+export const SUPPORTED_PROTOCOL_VERSIONS = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2024-11-05",
+] as const;
+export const DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 
 export interface McpToolDefinition {
   name: string;
@@ -281,6 +291,51 @@ export const TOOLS: readonly McpToolDefinition[] = [
 
 const TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
 
+interface PropertySchema {
+  type?: string;
+  enum?: readonly string[];
+  items?: { type?: string };
+  additionalProperties?: { type?: string } | boolean;
+}
+
+function jsonType(value: unknown): string {
+  if (Array.isArray(value)) return "array";
+  if (Number.isInteger(value)) return "integer";
+  return typeof value;
+}
+
+/**
+ * Enforce the tool's declared inputSchema so a mistyped, misspelled, or out-of-enum
+ * argument comes back as a tool error the model can correct, instead of being
+ * silently dropped (which would run the call with defaults). `null` counts as absent.
+ */
+function validateArguments(tool: McpToolDefinition, args: Record<string, unknown>): void {
+  for (const [field, value] of Object.entries(args)) {
+    const schema = tool.inputSchema.properties[field] as PropertySchema | undefined;
+    if (!schema) {
+      const known = Object.keys(tool.inputSchema.properties).join(", ") || "none";
+      throw new Error(`Unknown argument '${field}' for ${tool.name} (accepted: ${known})`);
+    }
+    if (value === null || value === undefined) continue;
+    const actual = jsonType(value);
+    if (schema.type && actual !== schema.type) {
+      throw new Error(`Argument '${field}' must be of type ${schema.type}, got ${actual}`);
+    }
+    if (schema.enum && !schema.enum.includes(value as string)) {
+      throw new Error(`Argument '${field}' must be one of: ${schema.enum.join(", ")}`);
+    }
+    const itemType = schema.items?.type;
+    if (itemType && (value as unknown[]).some((item) => jsonType(item) !== itemType)) {
+      throw new Error(`Argument '${field}' must contain only ${itemType} items`);
+    }
+    const valueType =
+      typeof schema.additionalProperties === "object" ? schema.additionalProperties.type : undefined;
+    if (valueType && Object.values(value as object).some((v) => jsonType(v) !== valueType)) {
+      throw new Error(`Argument '${field}' must map keys to ${valueType} values`);
+    }
+  }
+}
+
 function requireString(args: Record<string, unknown>, field: string): string {
   const value = args[field];
   if (typeof value !== "string" || value.trim().length === 0) {
@@ -372,6 +427,15 @@ export class Ring0McpServer {
         ? (msg.params as Record<string, unknown>)
         : undefined;
 
+    if (!isNotification && id === null) {
+      // MCP request ids MUST be a string or a number (null is not allowed either).
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request: id must be a string or number" },
+      };
+    }
+
     if (typeof method !== "string" || !method) {
       if (isNotification) return null;
       return {
@@ -381,11 +445,10 @@ export class Ring0McpServer {
       };
     }
 
-    if (method === "notifications/initialized") {
-      this.initialized = true;
-      return null;
-    }
-    if (method.startsWith("notifications/")) {
+    if (isNotification) {
+      if (method === "notifications/initialized") {
+        this.initialized = true;
+      }
       return null;
     }
 
@@ -429,7 +492,6 @@ export class Ring0McpServer {
         }
         result = await this._callTool(toolName, toolArgs);
       } else {
-        if (isNotification) return null;
         return {
           jsonrpc: "2.0",
           id,
@@ -440,10 +502,8 @@ export class Ring0McpServer {
         };
       }
 
-      if (isNotification) return null;
       return { jsonrpc: "2.0", id, result };
     } catch (err: unknown) {
-      if (isNotification) return null;
       const errMsg = err instanceof Error ? err.message : String(err);
       return {
         jsonrpc: "2.0",
@@ -456,11 +516,30 @@ export class Ring0McpServer {
     }
   }
 
+  /**
+   * Dispatch one parsed stdio payload: a single JSON-RPC message or a JSON-RPC batch
+   * (protocol revision 2025-03-26 requires servers to accept batches).
+   * Returns `null` when nothing must be written back (notifications only).
+   */
+  async handlePayload(payload: unknown): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
+    if (!Array.isArray(payload)) {
+      return this.handleMessage(payload);
+    }
+    if (payload.length === 0) {
+      return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
+    }
+    const responses = await Promise.all(payload.map((message) => this.handleMessage(message)));
+    const answered = responses.filter((resp): resp is JsonRpcResponse => resp !== null);
+    return answered.length > 0 ? answered : null;
+  }
+
   private async _callTool(
     name: string,
     args: Record<string, unknown>,
   ): Promise<McpCallToolResult> {
     try {
+      const tool = TOOLS.find((t) => t.name === name);
+      if (tool) validateArguments(tool, args);
       switch (name) {
         case "ring0_create_sandbox": {
           const sbx = await this.client.createSandbox({
@@ -500,7 +579,6 @@ export class Ring0McpServer {
           const sandboxId = requireString(args, "sandbox_id");
           const res = await this.client.hibernateSandbox(sandboxId, {
             archive: optionalBoolean(args, "archive"),
-            upload_to_r2: optionalBoolean(args, "upload_to_r2"),
           });
           return jsonTextResult(res);
         }
@@ -603,6 +681,9 @@ export class Ring0McpServer {
 
   /**
    * Attach this server to newline-delimited JSON-RPC 2.0 stdio streams.
+   * Requests are handled concurrently, so a slow tool call never delays `ping` or
+   * other requests; responses are correlated by `id`. Resolves once stdin ends and
+   * every in-flight request has been answered.
    */
   serveStdio(
     input: NodeJS.ReadableStream = process.stdin,
@@ -610,9 +691,9 @@ export class Ring0McpServer {
   ): Promise<void> {
     return new Promise((resolve) => {
       let buffer = "";
-      let chain = Promise.resolve();
+      const inFlight = new Set<Promise<void>>();
 
-      const writeResponse = (resp: JsonRpcResponse | null | undefined) => {
+      const writeResponse = (resp: JsonRpcResponse | JsonRpcResponse[] | null | undefined) => {
         if (resp !== null && resp !== undefined) {
           output.write(`${JSON.stringify(resp)}\n`);
         }
@@ -622,22 +703,21 @@ export class Ring0McpServer {
         const trimmed = rawLine.trim();
         if (!trimmed) return;
 
-        chain = chain.then(async () => {
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(trimmed);
-          } catch {
-            writeResponse({
-              jsonrpc: "2.0",
-              id: null,
-              error: { code: -32700, message: "Parse error" },
-            });
-            return;
-          }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          writeResponse({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32700, message: "Parse error" },
+          });
+          return;
+        }
 
-          const response = await this.handleMessage(parsed);
-          writeResponse(response);
-        });
+        const pending = this.handlePayload(parsed).then(writeResponse);
+        inFlight.add(pending);
+        void pending.finally(() => inFlight.delete(pending));
       };
 
       input.setEncoding("utf8");
@@ -656,7 +736,7 @@ export class Ring0McpServer {
           enqueueLine(buffer);
           buffer = "";
         }
-        chain.then(() => resolve());
+        void Promise.all(inFlight).then(() => resolve());
       });
     });
   }
