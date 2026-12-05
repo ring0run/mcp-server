@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
-import { Ring0Client } from "../src/vendor-ring0-sdk.js";
+import { Ring0Client } from "@ring0/sdk";
 import { Ring0McpServer } from "../src/server.js";
 
 function offlineServer(): Ring0McpServer {

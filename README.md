@@ -1,6 +1,6 @@
 # `@ring0/mcp-server`
 
-Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 stdio server exposing [`ring0.run`](https://ring0.run) bare-metal Linux microVMs to Claude Desktop, Claude Code, Cursor, and any MCP-compatible agent harness.
+Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (zero third-party dependencies, built on `@ring0/sdk`) exposing [`ring0.run`](https://ring0.run) bare-metal Linux microVMs to Claude Desktop, Claude Code, Cursor, and any MCP-compatible agent harness.
 
 ## Using with AI Agents
 

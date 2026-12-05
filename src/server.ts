@@ -1,5 +1,5 @@
 /**
- * @ring0/mcp-server: Zero-dependency MCP JSON-RPC 2.0 stdio server for ring0.run.
+ * @ring0/mcp-server: MCP JSON-RPC 2.0 stdio server for ring0.run (zero third-party dependencies).
  */
 
 import {
@@ -10,11 +10,11 @@ import {
   type SandboxSize,
   type ScreenshotFormat,
   type WakeReason,
-} from "./vendor-ring0-sdk.js";
+} from "@ring0/sdk";
 
 export const SERVER_INFO = {
   name: "ring0-mcp-server",
-  version: "0.1.0",
+  version: "0.1.1", // x-release-please-version
 } as const;
 
 /**
@@ -110,7 +110,8 @@ export const TOOLS: readonly McpToolDefinition[] = [
         },
         hard_ttl_secs: {
           type: "integer",
-          description: "Hard wall-clock TTL in seconds (0 disables).",
+          description:
+            "Longest continuous run in seconds before the sandbox is stopped; time spent hibernated does not count (0 disables).",
         },
         env_vars: {
           type: "object",

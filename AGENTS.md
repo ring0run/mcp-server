@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`@ring0/mcp-server`) exposing `ring0.run` Linux microVM tools to AI coding agents.
+Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`@ring0/mcp-server`, zero third-party dependencies) exposing `ring0.run` Linux microVM tools to AI coding agents.
 
 ## Canonical Reference
 - Concise index: https://ring0.run/llms.txt
