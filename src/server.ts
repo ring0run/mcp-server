@@ -106,7 +106,7 @@ export const TOOLS: readonly McpToolDefinition[] = [
         },
         idle_hibernate_secs: {
           type: "integer",
-          description: "Auto-hibernate idle timeout in seconds (0 disables).",
+          description: "Auto-hibernate idle timeout in seconds (default: 0, disabled).",
         },
         hard_ttl_secs: {
           type: "integer",

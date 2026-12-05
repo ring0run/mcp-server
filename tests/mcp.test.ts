@@ -63,7 +63,7 @@ function startMockApi(): Promise<MockApi> {
           guest_ip: "198.51.100.5",
           ssh_command: `ring0 ssh ${id}`,
           preview_base_url: `https://on.ring0.run/s/${id}`,
-          idle_hibernate_secs: body.idle_hibernate_secs ?? 600,
+          idle_hibernate_secs: body.idle_hibernate_secs ?? 0,
           hard_ttl_secs: body.hard_ttl_secs ?? 86400,
           last_state_change_unix: 1700000000,
           created_at: "2026-01-01T00:00:00Z",
