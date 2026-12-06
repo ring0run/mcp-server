@@ -5,10 +5,12 @@
 import {
   Ring0Client,
   Ring0Error,
+  type DesktopInputAction,
   type ForkMode,
   type NetworkPolicy,
   type SandboxSize,
   type ScreenshotFormat,
+  type TtlAction,
   type WakeReason,
 } from "@ring0/sdk";
 
@@ -79,7 +81,7 @@ export interface Ring0McpServerOptions {
 }
 
 /**
- * Complete catalog of the 10 ring0.run MCP tools.
+ * Complete catalog of the 17 ring0.run MCP tools.
  */
 export const TOOLS: readonly McpToolDefinition[] = [
   {
@@ -111,7 +113,17 @@ export const TOOLS: readonly McpToolDefinition[] = [
         hard_ttl_secs: {
           type: "integer",
           description:
-            "Longest continuous run in seconds before the sandbox is stopped; time spent hibernated does not count (0 disables).",
+            "Longest continuous run in seconds before TTL enforcement; time spent hibernated does not count (0 disables).",
+        },
+        ttl_action: {
+          type: "string",
+          enum: ["stop", "hibernate", "destroy"],
+          description: "Action when hard_ttl_secs expires (default: stop).",
+        },
+        idempotency_key: {
+          type: "string",
+          description:
+            "Optional caller-generated Idempotency-Key (24h retention) so retries return the original sandbox without duplicates.",
         },
         env_vars: {
           type: "object",
@@ -164,6 +176,136 @@ export const TOOLS: readonly McpToolDefinition[] = [
         max_output_bytes: {
           type: "integer",
           description: "Maximum captured stdout/stderr bytes.",
+        },
+        idempotency_key: {
+          type: "string",
+          description:
+            "Optional caller-generated Idempotency-Key (24h retention) so retries return the original command result.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ring0_start_run",
+    description:
+      "Start a durable detached command run that survives disconnects and exposes cursor-resumable stdout/stderr and exit status.",
+    inputSchema: {
+      type: "object",
+      required: ["sandbox_id", "cmd"],
+      properties: {
+        sandbox_id: { type: "string", description: "Target sandbox ID." },
+        cmd: { type: "string", description: "Command string to execute inside the sandbox." },
+        cwd: { type: "string", description: "Working directory inside the sandbox." },
+        env: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Additional environment variables for this run.",
+        },
+        timeout_secs: {
+          type: "integer",
+          description: "Execution timeout in seconds (default: 60).",
+        },
+        max_output_bytes: {
+          type: "integer",
+          description: "Optional retained output cap in bytes (default: 16 MiB).",
+        },
+        idempotency_key: {
+          type: "string",
+          description:
+            "Optional caller-generated Idempotency-Key (24h retention) so retries return the original run_id without duplicate execution.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ring0_get_run",
+    description:
+      "Inspect the persisted status, exit code, output byte offset, and terminal state (including host_lost) of a durable run.",
+    inputSchema: {
+      type: "object",
+      required: ["sandbox_id", "run_id"],
+      properties: {
+        sandbox_id: { type: "string", description: "Target sandbox ID." },
+        run_id: { type: "string", description: "Durable run ID returned by ring0_start_run." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ring0_read_run_output",
+    description:
+      "Read ordered stdout/stderr chunks of a durable run starting at an exact byte offset cursor, reporting any retention gap explicitly.",
+    inputSchema: {
+      type: "object",
+      required: ["sandbox_id", "run_id"],
+      properties: {
+        sandbox_id: { type: "string", description: "Target sandbox ID." },
+        run_id: { type: "string", description: "Durable run ID returned by ring0_start_run." },
+        offset: {
+          type: "integer",
+          description: "Byte offset cursor to resume reading from (default: 0).",
+        },
+        limit: {
+          type: "integer",
+          description: "Maximum bytes to return in this read (default: 262144).",
+        },
+        wait_ms: {
+          type: "integer",
+          description: "Optional long-poll wait in milliseconds (up to 15000).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ring0_cancel_run",
+    description: "Cancel a currently running durable command run and terminate its guest process.",
+    inputSchema: {
+      type: "object",
+      required: ["sandbox_id", "run_id"],
+      properties: {
+        sandbox_id: { type: "string", description: "Target sandbox ID." },
+        run_id: { type: "string", description: "Durable run ID to cancel." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ring0_read_file",
+    description: "Read a file from inside a running ring0.run sandbox.",
+    inputSchema: {
+      type: "object",
+      required: ["sandbox_id", "path"],
+      properties: {
+        sandbox_id: { type: "string", description: "Target sandbox ID." },
+        path: { type: "string", description: "Absolute file path inside the sandbox." },
+        max_bytes: {
+          type: "integer",
+          description: "Optional maximum number of bytes to read.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ring0_write_file",
+    description: "Write UTF-8 text or base64-encoded binary content to a file inside a sandbox.",
+    inputSchema: {
+      type: "object",
+      required: ["sandbox_id", "path"],
+      properties: {
+        sandbox_id: { type: "string", description: "Target sandbox ID." },
+        path: { type: "string", description: "Absolute destination path inside the sandbox." },
+        content: { type: "string", description: "UTF-8 file content to write." },
+        content_base64: {
+          type: "string",
+          description: "Base64-encoded binary content (use instead of content).",
+        },
+        mode: {
+          type: "integer",
+          description: "Optional Unix file mode as integer (e.g. 420 for 0644).",
         },
       },
       additionalProperties: false,
@@ -224,6 +366,11 @@ export const TOOLS: readonly McpToolDefinition[] = [
           type: "object",
           description: "Optional Safe YOLO network policy override for the forked child.",
         },
+        idempotency_key: {
+          type: "string",
+          description:
+            "Optional caller-generated Idempotency-Key (24h retention) so retries return the original child sandbox.",
+        },
       },
       additionalProperties: false,
     },
@@ -272,6 +419,34 @@ export const TOOLS: readonly McpToolDefinition[] = [
           enum: ["png", "webp"],
           description: "Image encoding format (default: png).",
         },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ring0_desktop_input",
+    description:
+      "Send mouse or keyboard input (mouse_move, mouse_click, type_text, key_press, scroll) to the sandbox virtual desktop.",
+    inputSchema: {
+      type: "object",
+      required: ["sandbox_id", "action"],
+      properties: {
+        sandbox_id: { type: "string", description: "Target sandbox ID." },
+        action: {
+          type: "string",
+          enum: ["mouse_move", "mouse_click", "type_text", "key_press", "scroll"],
+          description: "Desktop input action type.",
+        },
+        x: { type: "integer", description: "X pixel coordinate for mouse/scroll actions." },
+        y: { type: "integer", description: "Y pixel coordinate for mouse/scroll actions." },
+        button: {
+          type: "integer",
+          description: "Mouse button (1=left, 2=middle, 3=right) for mouse_click.",
+        },
+        count: { type: "integer", description: "Click count (e.g. 2 for double-click)." },
+        text: { type: "string", description: "Text string to type for type_text." },
+        key: { type: "string", description: "Key symbol (e.g. Return, Ctrl+s) for key_press." },
+        delta_y: { type: "integer", description: "Vertical scroll delta for scroll." },
       },
       additionalProperties: false,
     },
@@ -550,9 +725,11 @@ export class Ring0McpServer {
             from_snapshot: optionalString(args, "from_snapshot"),
             idle_hibernate_secs: optionalNumber(args, "idle_hibernate_secs"),
             hard_ttl_secs: optionalNumber(args, "hard_ttl_secs"),
+            ttl_action: optionalString(args, "ttl_action") as TtlAction | undefined,
             env_vars: optionalStringRecord(args, "env_vars"),
             ssh_authorized_keys: optionalStringArray(args, "ssh_authorized_keys"),
             network_policy: args.network_policy as NetworkPolicy | undefined,
+            idempotency_key: optionalString(args, "idempotency_key"),
           });
           return jsonTextResult(sbx);
         }
@@ -572,6 +749,73 @@ export class Ring0McpServer {
             timeout_secs: optionalNumber(args, "timeout_secs"),
             stdin: optionalString(args, "stdin"),
             max_output_bytes: optionalNumber(args, "max_output_bytes"),
+            idempotency_key: optionalString(args, "idempotency_key"),
+          });
+          return jsonTextResult(res);
+        }
+
+        case "ring0_start_run": {
+          const sandboxId = requireString(args, "sandbox_id");
+          const cmd = requireString(args, "cmd");
+          const res = await this.client.startRun(sandboxId, {
+            cmd,
+            cwd: optionalString(args, "cwd"),
+            env: optionalStringRecord(args, "env"),
+            timeout_secs: optionalNumber(args, "timeout_secs"),
+            max_output_bytes: optionalNumber(args, "max_output_bytes"),
+            idempotency_key: optionalString(args, "idempotency_key"),
+          });
+          return jsonTextResult(res);
+        }
+
+        case "ring0_get_run": {
+          const sandboxId = requireString(args, "sandbox_id");
+          const runId = requireString(args, "run_id");
+          const res = await this.client.getRun(sandboxId, runId);
+          return jsonTextResult(res);
+        }
+
+        case "ring0_read_run_output": {
+          const sandboxId = requireString(args, "sandbox_id");
+          const runId = requireString(args, "run_id");
+          const res = await this.client.readRunOutput(sandboxId, runId, {
+            offset: optionalNumber(args, "offset"),
+            limit: optionalNumber(args, "limit"),
+            wait_ms: optionalNumber(args, "wait_ms"),
+          });
+          return jsonTextResult(res);
+        }
+
+        case "ring0_cancel_run": {
+          const sandboxId = requireString(args, "sandbox_id");
+          const runId = requireString(args, "run_id");
+          const res = await this.client.cancelRun(sandboxId, runId);
+          return jsonTextResult(res);
+        }
+
+        case "ring0_read_file": {
+          const sandboxId = requireString(args, "sandbox_id");
+          const filePath = requireString(args, "path");
+          const res = await this.client.readFile(sandboxId, filePath, {
+            max_bytes: optionalNumber(args, "max_bytes"),
+            raw: false,
+          });
+          return jsonTextResult(res);
+        }
+
+        case "ring0_write_file": {
+          const sandboxId = requireString(args, "sandbox_id");
+          const filePath = requireString(args, "path");
+          const content = optionalString(args, "content");
+          const contentBase64 = optionalString(args, "content_base64");
+          if (content === undefined && contentBase64 === undefined) {
+            throw new Error("Provide either 'content' or 'content_base64' for ring0_write_file");
+          }
+          const res = await this.client.writeFile(sandboxId, {
+            path: filePath,
+            content,
+            content_base64: contentBase64,
+            mode: optionalNumber(args, "mode"),
           });
           return jsonTextResult(res);
         }
@@ -598,6 +842,7 @@ export class Ring0McpServer {
             name: optionalString(args, "name"),
             mode: optionalString(args, "mode") as ForkMode | undefined,
             network_policy: args.network_policy as NetworkPolicy | undefined,
+            idempotency_key: optionalString(args, "idempotency_key"),
           });
           return jsonTextResult(forked);
         }
@@ -650,6 +895,60 @@ export class Ring0McpServer {
             ],
             isError: false,
           };
+        }
+
+        case "ring0_desktop_input": {
+          const sandboxId = requireString(args, "sandbox_id");
+          const action = requireString(args, "action");
+          let payload: DesktopInputAction;
+          switch (action) {
+            case "mouse_move": {
+              const x = optionalNumber(args, "x");
+              const y = optionalNumber(args, "y");
+              if (x === undefined || y === undefined) {
+                throw new Error("mouse_move requires integer arguments 'x' and 'y'");
+              }
+              payload = { action: "mouse_move", x, y };
+              break;
+            }
+            case "mouse_click": {
+              const x = optionalNumber(args, "x");
+              const y = optionalNumber(args, "y");
+              if (x === undefined || y === undefined) {
+                throw new Error("mouse_click requires integer arguments 'x' and 'y'");
+              }
+              payload = {
+                action: "mouse_click",
+                x,
+                y,
+                button: optionalNumber(args, "button"),
+                count: optionalNumber(args, "count"),
+              };
+              break;
+            }
+            case "type_text": {
+              payload = { action: "type_text", text: requireString(args, "text") };
+              break;
+            }
+            case "key_press": {
+              payload = { action: "key_press", key: requireString(args, "key") };
+              break;
+            }
+            case "scroll": {
+              const x = optionalNumber(args, "x");
+              const y = optionalNumber(args, "y");
+              const delta_y = optionalNumber(args, "delta_y");
+              if (x === undefined || y === undefined || delta_y === undefined) {
+                throw new Error("scroll requires integer arguments 'x', 'y', and 'delta_y'");
+              }
+              payload = { action: "scroll", x, y, delta_y };
+              break;
+            }
+            default:
+              throw new Error(`Unsupported desktop input action '${action}'`);
+          }
+          const res = await this.client.desktopInput(sandboxId, payload);
+          return jsonTextResult(res);
         }
 
         case "ring0_destroy_sandbox": {

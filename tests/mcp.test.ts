@@ -98,6 +98,132 @@ function startMockApi(): Promise<MockApi> {
           return;
         }
 
+        if (method === "POST" && rest === "runs") {
+          send(201, {
+            run_id: "run-mcp-1",
+            sandbox_id: id,
+            cmd: body.cmd,
+            cwd: body.cwd ?? "",
+            state: "exited",
+            exit_code: 0,
+            started_at_unix: 1700000000,
+            finished_at_unix: 1700000001,
+            duration_ms: 14,
+            total_bytes: 12,
+            retained_from_offset: 0,
+            truncated: false,
+            error: null,
+            output_retention_bytes: 16777216,
+            output_retention_secs: 86400,
+          });
+          return;
+        }
+
+        if (method === "GET" && rest === "runs/run-mcp-1") {
+          send(200, {
+            run_id: "run-mcp-1",
+            sandbox_id: id,
+            cmd: "npm test",
+            cwd: "/workspace",
+            state: "exited",
+            exit_code: 0,
+            started_at_unix: 1700000000,
+            finished_at_unix: 1700000001,
+            duration_ms: 14,
+            total_bytes: 12,
+            retained_from_offset: 0,
+            truncated: false,
+            error: null,
+            output_retention_bytes: 16777216,
+            output_retention_secs: 86400,
+          });
+          return;
+        }
+
+        if (method === "GET" && rest === "runs/run-mcp-1/output") {
+          send(200, {
+            run: {
+              run_id: "run-mcp-1",
+              sandbox_id: id,
+              cmd: "npm test",
+              cwd: "/workspace",
+              state: "exited",
+              exit_code: 0,
+              started_at_unix: 1700000000,
+              finished_at_unix: 1700000001,
+              duration_ms: 14,
+              total_bytes: 12,
+              retained_from_offset: 0,
+              truncated: false,
+              error: null,
+              output_retention_bytes: 16777216,
+              output_retention_secs: 86400,
+            },
+            chunks: [
+              {
+                offset: 0,
+                end_offset: 12,
+                stream: "stdout",
+                data: "all passing\n",
+                data_base64: Buffer.from("all passing\n").toString("base64"),
+              },
+            ],
+            requested_offset: 0,
+            next_offset: 12,
+            retained_from_offset: 0,
+            gap: null,
+            done: true,
+          });
+          return;
+        }
+
+        if (method === "POST" && rest === "runs/run-mcp-1/cancel") {
+          send(200, {
+            run_id: "run-mcp-1",
+            sandbox_id: id,
+            cmd: "npm test",
+            cwd: "/workspace",
+            state: "cancelled",
+            exit_code: null,
+            started_at_unix: 1700000000,
+            finished_at_unix: 1700000001,
+            duration_ms: 14,
+            total_bytes: 12,
+            retained_from_offset: 0,
+            truncated: false,
+            error: "cancelled by caller",
+            output_retention_bytes: 16777216,
+            output_retention_secs: 86400,
+          });
+          return;
+        }
+
+        if (method === "PUT" && rest === "files") {
+          send(200, {
+            path: body.path,
+            bytes_written: Buffer.byteLength(body.content ?? ""),
+          });
+          return;
+        }
+
+        if (method === "GET" && rest === "files") {
+          const parsedUrl = new URL(reqUrl, "http://127.0.0.1");
+          const filePath = parsedUrl.searchParams.get("path") ?? "/tmp/a.txt";
+          send(200, {
+            path: filePath,
+            mode: 420,
+            size_bytes: 5,
+            content_base64: Buffer.from("hello").toString("base64"),
+            content_utf8: "hello",
+          });
+          return;
+        }
+
+        if (method === "POST" && rest === "desktop/input") {
+          send(200, { duration_ms: 7 });
+          return;
+        }
+
         if (method === "POST" && rest === "hibernate") {
           sbx.state = "hibernated";
           send(200, {
@@ -267,7 +393,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 10 tools, and executes full sandbox + Safe YOLO flows", async () => {
+  it("completes MCP handshake, lists all 17 tools, and executes full sandbox + durable run + file + desktop + Safe YOLO flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -292,12 +418,19 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_create_sandbox",
       "ring0_list_sandboxes",
       "ring0_exec",
+      "ring0_start_run",
+      "ring0_get_run",
+      "ring0_read_run_output",
+      "ring0_cancel_run",
+      "ring0_read_file",
+      "ring0_write_file",
       "ring0_hibernate",
       "ring0_wake",
       "ring0_fork",
       "ring0_list_approvals",
       "ring0_resolve_approval",
       "ring0_desktop_screenshot",
+      "ring0_desktop_input",
       "ring0_destroy_sandbox",
     ]);
     const createTool = listedTools.find((t) => t.name === "ring0_create_sandbox");
@@ -366,6 +499,60 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.equal(shotResp.result.content[0].type, "image");
     assert.equal(shotResp.result.content[0].mimeType, "image/png");
     assert.equal(shotResp.result.content[0].data, FAKE_PNG.toString("base64"));
+
+    const inputResp = await mcp.sendRequest(101, "tools/call", {
+      name: "ring0_desktop_input",
+      arguments: { sandbox_id: created.id, action: "mouse_click", x: 120, y: 240, button: 1 },
+    });
+    assert.equal(inputResp.result.isError, false);
+    assert.equal(JSON.parse(inputResp.result.content[0].text as string).duration_ms, 7);
+
+    const writeResp = await mcp.sendRequest(102, "tools/call", {
+      name: "ring0_write_file",
+      arguments: { sandbox_id: created.id, path: "/workspace/a.txt", content: "hello" },
+    });
+    assert.equal(writeResp.result.isError, false);
+    assert.equal(JSON.parse(writeResp.result.content[0].text as string).bytes_written, 5);
+
+    const readResp = await mcp.sendRequest(103, "tools/call", {
+      name: "ring0_read_file",
+      arguments: { sandbox_id: created.id, path: "/workspace/a.txt" },
+    });
+    assert.equal(readResp.result.isError, false);
+    assert.equal(JSON.parse(readResp.result.content[0].text as string).content_utf8, "hello");
+
+    const runStartResp = await mcp.sendRequest(104, "tools/call", {
+      name: "ring0_start_run",
+      arguments: {
+        sandbox_id: created.id,
+        cmd: "npm test",
+        idempotency_key: "mcp-run-idem-1",
+      },
+    });
+    assert.equal(runStartResp.result.isError, false);
+    const runMeta = JSON.parse(runStartResp.result.content[0].text as string);
+    assert.equal(runMeta.run_id, "run-mcp-1");
+
+    const runGetResp = await mcp.sendRequest(105, "tools/call", {
+      name: "ring0_get_run",
+      arguments: { sandbox_id: created.id, run_id: "run-mcp-1" },
+    });
+    assert.equal(runGetResp.result.isError, false);
+    assert.equal(JSON.parse(runGetResp.result.content[0].text as string).exit_code, 0);
+
+    const runOutResp = await mcp.sendRequest(106, "tools/call", {
+      name: "ring0_read_run_output",
+      arguments: { sandbox_id: created.id, run_id: "run-mcp-1", offset: 0 },
+    });
+    assert.equal(runOutResp.result.isError, false);
+    assert.equal(JSON.parse(runOutResp.result.content[0].text as string).next_offset, 12);
+
+    const runCancelResp = await mcp.sendRequest(107, "tools/call", {
+      name: "ring0_cancel_run",
+      arguments: { sandbox_id: created.id, run_id: "run-mcp-1" },
+    });
+    assert.equal(runCancelResp.result.isError, false);
+    assert.equal(JSON.parse(runCancelResp.result.content[0].text as string).state, "cancelled");
 
     const sandboxesResp = await mcp.sendRequest(11, "tools/call", {
       name: "ring0_list_sandboxes",
