@@ -1,18 +1,26 @@
 # `@ring0/mcp-server`
 
-Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (zero third-party dependencies, built on `@ring0/sdk`) exposing [`ring0.run`](https://ring0.run) bare-metal Linux microVMs to Claude Desktop, Claude Code, Cursor, and any MCP-compatible agent harness.
+Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **125 tools** at 100% parity with the Control Plane REST API and official SDKs.
 
-## Using with AI Agents
+## Option 1: Hosted MCP Server with Browser OAuth 2.1 (Recommended)
 
-If you are using an AI coding agent with this repository, point it to [`AGENTS.md`](./AGENTS.md) and the live platform reference rather than relying on static README lists:
+For Claude Desktop, Claude Code, Cursor, ChatGPT, Windsurf, or any remote MCP client, connect directly to the hosted Streamable HTTP endpoint so you can sign in with your browser and approve workspace permissions without creating or pasting API keys:
 
-- Concise index: [`https://ring0.run/llms.txt`](https://ring0.run/llms.txt)
-- Full platform reference: [`https://ring0.run/llms-full.txt`](https://ring0.run/llms-full.txt)
-- Interactive docs: [`https://ring0.run/docs`](https://ring0.run/docs)
+```text
+https://api.ring0.run/mcp
+```
 
-## Quick Start (MCP Client Configuration)
+- **Claude Code:**
+  ```bash
+  claude mcp add --transport http ring0 https://api.ring0.run/mcp
+  ```
+- **Claude Desktop / ChatGPT / Cursor / Windsurf:** add a remote MCP server with URL `https://api.ring0.run/mcp`. Your client automatically discovers OAuth 2.1 metadata, opens your browser to `ring0.run/oauth/authorize`, and stores short-lived rotating tokens. Manage or revoke connected apps anytime under **Console -> API Keys**.
+- **Hosted Bearer Token auth (CI and headless automation):** send `Authorization: Bearer ring0_live_...` to `https://api.ring0.run/mcp`.
+- **Optional toolset filtering:** append `?toolsets=sandboxes,files,runs,desktop` to expose only specific categories to your model.
 
-Only `RING0_API_KEY` is required.
+## Option 2: Local Stdio MCP Server (`npx -y @ring0/mcp-server`)
+
+Zero third-party dependencies, built on `@ring0/sdk`. Uses `RING0_API_KEY`, `--api-key`, or your existing `~/.ring0/credentials.json` from `ring0 auth login`.
 
 ```json
 {
@@ -28,38 +36,40 @@ Only `RING0_API_KEY` is required.
 }
 ```
 
-Or run from a local build:
+Optionally narrow the exposed toolset list with `--toolsets` or `RING0_MCP_TOOLSETS`:
 
-```json
-{
-  "mcpServers": {
-    "ring0": {
-      "command": "node",
-      "args": ["/path/to/mcp-server/dist/cli.js"],
-      "env": {
-        "RING0_API_KEY": "ring0_live_..."
-      }
-    }
-  }
-}
+```bash
+RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files,runs,network
 ```
 
-## Exposed Tools (10)
+## Full API Parity (125 Tools Across 16 Toolsets)
 
-| Tool | Description |
-| :--- | :--- |
-| `ring0_create_sandbox` | Provision a new Ubuntu microVM sandbox (`micro` to `xlarge`, optional `/dev/kvm`, Safe YOLO egress) |
-| `ring0_list_sandboxes` | List active, hibernated, and stopped sandboxes |
-| `ring0_exec` | Run shell commands inside a sandbox |
-| `ring0_hibernate` | Snapshot live RAM and disk state and pause compute billing |
-| `ring0_wake` | Restore a hibernated sandbox in ~350-500ms with PIDs and sockets intact |
-| `ring0_fork` | Fork a sandbox (`live_ram_and_disk` live clone or `disk_only`) |
-| `ring0_list_approvals` | List pending Safe YOLO human-in-the-loop approval gates |
-| `ring0_resolve_approval` | Approve or reject a held outbound API request |
-| `ring0_desktop_screenshot` | Capture a 1080p PNG/WebP screenshot returned as an MCP `image` block |
-| `ring0_destroy_sandbox` | Destroy a sandbox and stop billing |
+Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 125-tool catalog:
 
-See [`ring0.run`](https://ring0.run) for sizing tiers, hardware specs, and current pricing.
+| Toolset | Tools | Capabilities |
+| :--- | :---: | :--- |
+| `sandboxes` | 16 | Create, list, inspect, update, destroy, hibernate, wake, stop, live fork, recover, metrics, preview tokens, sync exec, and schedules |
+| `files` | 2 | Read and write UTF-8 or base64 files directly over the out-of-band control channel |
+| `runs` | 6 | Disconnect-safe durable runs (`start`, `list`, `get`, cursor-resumable `read_run_output`, `cancel`) and multi-turn `prompt_sandbox` |
+| `network` | 13 | Safe YOLO egress policies, auto-tightening observations/lock/allow/relearn, human approvals, and private L3 VLANs |
+| `desktop` | 9 | Virtual desktop lifecycle, 1080p PNG/WebP screenshots, mouse/keyboard input, MP4 recording, and managed Chromium browser |
+| `storage` | 8 | Disk snapshots and host-side copy-on-write base volumes with immutable revisions |
+| `stacks` | 7 | Multi-service KVM stacks sharing an isolated private VLAN with joint hibernate, wake, and fork |
+| `races` | 6 | Speculative N-way live-fork branching with workspace diff inspection, winner promotion, and automatic loser reaping |
+| `receipts` | 6 | Signed Ed25519 DSSE execution receipts, offline verification, and JWKS discovery |
+| `config` | 5 | Reusable sandbox environment templates |
+| `secrets` | 5 | Encrypted org secrets vault (write/rotate/delete/metadata; plaintext never returned) |
+| `access` | 11 | SSH keys, scoped and auto-scoping API keys, and connected OAuth MCP app grants |
+| `automation` | 5 | HMAC-signed lifecycle webhooks with secret rotation and test delivery |
+| `orgs` | 5 | Multi-organization workspaces and active org switching |
+| `ci` | 11 | Ephemeral bare-metal GitHub Actions runners, jobs, and GitHub App installation linking |
+| `account` | 10 | Health, caller identity, console overview, billing balance, plans, checkout/portal links, nodes, audit logs, and WebSocket tickets |
+
+## Using with AI Agents
+
+- Interactive MCP docs: [`https://ring0.run/docs/mcp`](https://ring0.run/docs/mcp)
+- Concise LLM index: [`https://ring0.run/llms.txt`](https://ring0.run/llms.txt)
+- Full platform reference: [`https://ring0.run/llms-full.txt`](https://ring0.run/llms-full.txt)
 
 ## Development
 

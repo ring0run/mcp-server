@@ -2,11 +2,15 @@
 /**
  * ring0-mcp: Zero-dependency MCP stdio server binary for ring0.run.
  *
- * Configuration via CLI flag or environment variable:
+ * For browser OAuth 2.1 login (no manual API key required), connect directly to the
+ * hosted Streamable HTTP endpoint: https://api.ring0.run/mcp
+ *
+ * Local stdio configuration via CLI flags, environment variables, or `~/.ring0/credentials.json`:
  *   --api-key / RING0_API_KEY
+ *   --toolsets / RING0_MCP_TOOLSETS (comma-separated toolset filter)
  */
 
-import { Ring0McpServer, type Ring0McpServerOptions } from "./server.js";
+import { Ring0McpServer, TOOLSETS, type Ring0McpServerOptions } from "./server.js";
 
 function parseArgs(argv: string[]): Ring0McpServerOptions {
   const opts: Ring0McpServerOptions = {};
@@ -18,10 +22,17 @@ function parseArgs(argv: string[]): Ring0McpServerOptions {
       opts.edgeUrl = argv[++i];
     } else if (arg === "--api-key" && argv[i + 1]) {
       opts.apiKey = argv[++i];
+    } else if (arg === "--toolsets" && argv[i + 1]) {
+      opts.toolsets = argv[++i]
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
     } else if (arg === "--help" || arg === "-h") {
       process.stderr.write(
-        "Usage: ring0-mcp [--api-key KEY]\n" +
-          "Speaks Model Context Protocol (MCP) JSON-RPC 2.0 over stdio.\n",
+        "Usage: ring0-mcp [--api-key KEY] [--toolsets LIST]\n" +
+          "Speaks Model Context Protocol (MCP) JSON-RPC 2.0 over stdio with full ring0.run API parity.\n" +
+          "For OAuth 2.1 browser login without API keys, connect to https://api.ring0.run/mcp.\n" +
+          `Available toolsets: ${TOOLSETS.join(", ")}\n`,
       );
       process.exit(0);
     }

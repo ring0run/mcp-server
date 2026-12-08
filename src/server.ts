@@ -1,18 +1,14 @@
 /**
  * @ring0/mcp-server: MCP JSON-RPC 2.0 stdio server for ring0.run (zero third-party dependencies).
+ *
+ * Drives all 125 tools directly from the canonical `tools.json` manifest so local stdio
+ * and hosted Streamable HTTP (`https://api.ring0.run/mcp`) stay at 100% API parity.
  */
 
-import {
-  Ring0Client,
-  Ring0Error,
-  type DesktopInputAction,
-  type ForkMode,
-  type NetworkPolicy,
-  type SandboxSize,
-  type ScreenshotFormat,
-  type TtlAction,
-  type WakeReason,
-} from "@ring0/sdk";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Ring0Client, Ring0Error } from "@ring0/sdk";
 
 export const SERVER_INFO = {
   name: "ring0-mcp-server",
@@ -32,15 +28,43 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
 ] as const;
 export const DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
 
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
+  annotations?: McpToolAnnotations;
   inputSchema: {
     type: "object";
     required?: string[];
     properties: Record<string, unknown>;
     additionalProperties: boolean;
   };
+}
+
+interface CatalogHttpSpec {
+  method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  path: string;
+  pathParams: Record<string, string>;
+  queryParams: Record<string, string>;
+  headerParams: Record<string, string>;
+  bodyFields: Record<string, string>;
+  responseMode: "json" | "image" | "sse_collect";
+}
+
+interface CatalogToolEntry extends McpToolDefinition {
+  toolset: string;
+  http: CatalogHttpSpec;
+}
+
+interface ToolCatalogFile {
+  version: string;
+  tools: CatalogToolEntry[];
 }
 
 export interface McpTextContent {
@@ -78,394 +102,40 @@ export interface Ring0McpServerOptions {
   apiUrl?: string;
   edgeUrl?: string;
   apiKey?: string;
+  toolsets?: string[];
+}
+
+const CATALOG: ToolCatalogFile = JSON.parse(
+  fs.readFileSync(new URL("./tools.json", import.meta.url), "utf8"),
+) as ToolCatalogFile;
+
+export const TOOL_CATALOG_VERSION = CATALOG.version;
+
+const ALL_CATALOG_ENTRIES: readonly CatalogToolEntry[] = CATALOG.tools;
+const ENTRY_BY_NAME = new Map<string, CatalogToolEntry>(
+  ALL_CATALOG_ENTRIES.map((entry) => [entry.name, entry]),
+);
+
+function toPublicToolDefinition(entry: CatalogToolEntry): McpToolDefinition {
+  return {
+    name: entry.name,
+    description: entry.description,
+    annotations: entry.annotations,
+    inputSchema: entry.inputSchema,
+  };
 }
 
 /**
- * Complete catalog of the 17 ring0.run MCP tools.
+ * Complete canonical catalog of all ring0.run MCP tools (100% API parity).
  */
-export const TOOLS: readonly McpToolDefinition[] = [
-  {
-    name: "ring0_create_sandbox",
-    description:
-      "Create a new ring0.run Ubuntu microVM sandbox with optional size tier, opt-in /dev/kvm, env vars, and Safe YOLO network policy.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        name: { type: "string", description: "Optional human-readable sandbox name." },
-        size: {
-          type: "string",
-          enum: ["micro", "small", "default", "large", "xlarge"],
-          description:
-            "Compute size tier (micro, small, default, large, xlarge). See https://ring0.run for hardware specs and current pricing.",
-        },
-        nested_kvm: {
-          type: "boolean",
-          description: "Expose /dev/kvm inside the VM (disables live RAM snapshots).",
-        },
-        from_snapshot: {
-          type: "string",
-          description: "Optional source snapshot ID to clone disk from.",
-        },
-        idle_hibernate_secs: {
-          type: "integer",
-          description: "Auto-hibernate idle timeout in seconds (default: 0, disabled).",
-        },
-        hard_ttl_secs: {
-          type: "integer",
-          description:
-            "Longest continuous run in seconds before TTL enforcement; time spent hibernated does not count (0 disables).",
-        },
-        ttl_action: {
-          type: "string",
-          enum: ["stop", "hibernate", "destroy"],
-          description: "Action when hard_ttl_secs expires (default: stop).",
-        },
-        idempotency_key: {
-          type: "string",
-          description:
-            "Optional caller-generated Idempotency-Key (24h retention) so retries return the original sandbox without duplicates.",
-        },
-        env_vars: {
-          type: "object",
-          additionalProperties: { type: "string" },
-          description: "Environment variables injected at boot.",
-        },
-        ssh_authorized_keys: {
-          type: "array",
-          items: { type: "string" },
-          description: "SSH public keys authorized for root.",
-        },
-        network_policy: {
-          type: "object",
-          description:
-            "Host-enforced Safe YOLO egress/ingress policy (allow_domains, credentials, budgets, approvals).",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_list_sandboxes",
-    description: "List all ring0.run sandboxes and their current states, preview URLs, and nodes.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_exec",
-    description: "Execute a shell command inside a ring0.run sandbox.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id", "cmd"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        cmd: { type: "string", description: "Command string to execute inside the sandbox." },
-        cwd: { type: "string", description: "Working directory inside the sandbox." },
-        env: {
-          type: "object",
-          additionalProperties: { type: "string" },
-          description: "Additional environment variables for this command.",
-        },
-        timeout_secs: {
-          type: "integer",
-          description: "Execution timeout in seconds (default: 60).",
-        },
-        stdin: { type: "string", description: "Optional stdin text fed to the process." },
-        max_output_bytes: {
-          type: "integer",
-          description: "Maximum captured stdout/stderr bytes.",
-        },
-        idempotency_key: {
-          type: "string",
-          description:
-            "Optional caller-generated Idempotency-Key (24h retention) so retries return the original command result.",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_start_run",
-    description:
-      "Start a durable detached command run that survives disconnects and exposes cursor-resumable stdout/stderr and exit status.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id", "cmd"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        cmd: { type: "string", description: "Command string to execute inside the sandbox." },
-        cwd: { type: "string", description: "Working directory inside the sandbox." },
-        env: {
-          type: "object",
-          additionalProperties: { type: "string" },
-          description: "Additional environment variables for this run.",
-        },
-        timeout_secs: {
-          type: "integer",
-          description: "Execution timeout in seconds (default: 60).",
-        },
-        max_output_bytes: {
-          type: "integer",
-          description: "Optional retained output cap in bytes (default: 16 MiB).",
-        },
-        idempotency_key: {
-          type: "string",
-          description:
-            "Optional caller-generated Idempotency-Key (24h retention) so retries return the original run_id without duplicate execution.",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_get_run",
-    description:
-      "Inspect the persisted status, exit code, output byte offset, and terminal state (including host_lost) of a durable run.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id", "run_id"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        run_id: { type: "string", description: "Durable run ID returned by ring0_start_run." },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_read_run_output",
-    description:
-      "Read ordered stdout/stderr chunks of a durable run starting at an exact byte offset cursor, reporting any retention gap explicitly.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id", "run_id"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        run_id: { type: "string", description: "Durable run ID returned by ring0_start_run." },
-        offset: {
-          type: "integer",
-          description: "Byte offset cursor to resume reading from (default: 0).",
-        },
-        limit: {
-          type: "integer",
-          description: "Maximum bytes to return in this read (default: 262144).",
-        },
-        wait_ms: {
-          type: "integer",
-          description: "Optional long-poll wait in milliseconds (up to 15000).",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_cancel_run",
-    description: "Cancel a currently running durable command run and terminate its guest process.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id", "run_id"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        run_id: { type: "string", description: "Durable run ID to cancel." },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_read_file",
-    description: "Read a file from inside a running ring0.run sandbox.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id", "path"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        path: { type: "string", description: "Absolute file path inside the sandbox." },
-        max_bytes: {
-          type: "integer",
-          description: "Optional maximum number of bytes to read.",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_write_file",
-    description: "Write UTF-8 text or base64-encoded binary content to a file inside a sandbox.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id", "path"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        path: { type: "string", description: "Absolute destination path inside the sandbox." },
-        content: { type: "string", description: "UTF-8 file content to write." },
-        content_base64: {
-          type: "string",
-          description: "Base64-encoded binary content (use instead of content).",
-        },
-        mode: {
-          type: "integer",
-          description: "Optional Unix file mode as integer (e.g. 420 for 0644).",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_hibernate",
-    description:
-      "Hibernate a running sandbox (save live RAM and disk snapshot, pausing compute billing).",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        archive: {
-          type: "boolean",
-          description:
-            "Also archive the compressed RAM and disk snapshot to off-host object storage.",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_wake",
-    description:
-      "Wake a hibernated sandbox in ~350-500ms with live RAM, PIDs, and sockets intact.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        reason: {
-          type: "string",
-          enum: ["clean_hibernate", "crash_rollback", "live_fork"],
-          description: "Restore reason signal passed to the sandbox.",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_fork",
-    description:
-      "Fork an existing sandbox via sub-second live RAM+disk CoW clone or disk-only clone.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id"],
-      properties: {
-        sandbox_id: { type: "string", description: "Source sandbox ID to fork from." },
-        name: { type: "string", description: "Optional name for the forked child sandbox." },
-        mode: {
-          type: "string",
-          enum: ["live_ram_and_disk", "disk_only"],
-          description: "Fork mode (default: live_ram_and_disk).",
-        },
-        network_policy: {
-          type: "object",
-          description: "Optional Safe YOLO network policy override for the forked child.",
-        },
-        idempotency_key: {
-          type: "string",
-          description:
-            "Optional caller-generated Idempotency-Key (24h retention) so retries return the original child sandbox.",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_list_approvals",
-    description: "List pending Safe YOLO human-in-the-loop approval gates held outside the VM.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_resolve_approval",
-    description:
-      "Approve or reject a held outbound API request gated by a Safe YOLO approval rule.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id", "approval_id", "approved"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        approval_id: { type: "string", description: "Pending approval ID." },
-        approved: {
-          type: "boolean",
-          description: "True to release the held request, false to reject it.",
-        },
-        reason: { type: "string", description: "Optional audit note explaining the decision." },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_desktop_screenshot",
-    description: "Capture a 1080p screenshot from the sandbox's virtual desktop.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        format: {
-          type: "string",
-          enum: ["png", "webp"],
-          description: "Image encoding format (default: png).",
-        },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_desktop_input",
-    description:
-      "Send mouse or keyboard input (mouse_move, mouse_click, type_text, key_press, scroll) to the sandbox virtual desktop.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id", "action"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID." },
-        action: {
-          type: "string",
-          enum: ["mouse_move", "mouse_click", "type_text", "key_press", "scroll"],
-          description: "Desktop input action type.",
-        },
-        x: { type: "integer", description: "X pixel coordinate for mouse/scroll actions." },
-        y: { type: "integer", description: "Y pixel coordinate for mouse/scroll actions." },
-        button: {
-          type: "integer",
-          description: "Mouse button (1=left, 2=middle, 3=right) for mouse_click.",
-        },
-        count: { type: "integer", description: "Click count (e.g. 2 for double-click)." },
-        text: { type: "string", description: "Text string to type for type_text." },
-        key: { type: "string", description: "Key symbol (e.g. Return, Ctrl+s) for key_press." },
-        delta_y: { type: "integer", description: "Vertical scroll delta for scroll." },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "ring0_destroy_sandbox",
-    description: "Permanently destroy a ring0.run sandbox and stop all compute billing.",
-    inputSchema: {
-      type: "object",
-      required: ["sandbox_id"],
-      properties: {
-        sandbox_id: { type: "string", description: "Target sandbox ID to destroy." },
-      },
-      additionalProperties: false,
-    },
-  },
-];
+export const TOOLS: readonly McpToolDefinition[] = ALL_CATALOG_ENTRIES.map(toPublicToolDefinition);
 
-const TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
+/**
+ * Distinct toolset names available for optional `--toolsets` / `RING0_MCP_TOOLSETS` filtering.
+ */
+export const TOOLSETS: readonly string[] = Array.from(
+  new Set(ALL_CATALOG_ENTRIES.map((entry) => entry.toolset)),
+);
 
 interface PropertySchema {
   type?: string;
@@ -476,16 +146,34 @@ interface PropertySchema {
 
 function jsonType(value: unknown): string {
   if (Array.isArray(value)) return "array";
-  if (Number.isInteger(value)) return "integer";
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? "integer" : "number";
+  }
   return typeof value;
 }
 
+function matchesSchemaType(expected: string, actual: string): boolean {
+  if (expected === actual) return true;
+  if (expected === "number" && actual === "integer") return true;
+  return false;
+}
+
 /**
- * Enforce the tool's declared inputSchema so a mistyped, misspelled, or out-of-enum
- * argument comes back as a tool error the model can correct, instead of being
- * silently dropped (which would run the call with defaults). `null` counts as absent.
+ * Enforce the tool's declared inputSchema so a mistyped, misspelled, missing, or out-of-enum
+ * argument comes back as a tool error the model can correct, instead of being silently dropped.
+ * `null` counts as absent for optional fields.
  */
-function validateArguments(tool: McpToolDefinition, args: Record<string, unknown>): void {
+function validateArguments(tool: CatalogToolEntry, args: Record<string, unknown>): void {
+  for (const reqField of tool.inputSchema.required ?? []) {
+    const val = args[reqField];
+    if (val === undefined || val === null) {
+      throw new Error(`Missing required argument '${reqField}' for ${tool.name}`);
+    }
+    if (typeof val === "string" && val.trim().length === 0) {
+      throw new Error(`Missing required string argument '${reqField}'`);
+    }
+  }
+
   for (const [field, value] of Object.entries(args)) {
     const schema = tool.inputSchema.properties[field] as PropertySchema | undefined;
     if (!schema) {
@@ -494,64 +182,126 @@ function validateArguments(tool: McpToolDefinition, args: Record<string, unknown
     }
     if (value === null || value === undefined) continue;
     const actual = jsonType(value);
-    if (schema.type && actual !== schema.type) {
+    if (schema.type && !matchesSchemaType(schema.type, actual)) {
       throw new Error(`Argument '${field}' must be of type ${schema.type}, got ${actual}`);
     }
     if (schema.enum && !schema.enum.includes(value as string)) {
       throw new Error(`Argument '${field}' must be one of: ${schema.enum.join(", ")}`);
     }
     const itemType = schema.items?.type;
-    if (itemType && (value as unknown[]).some((item) => jsonType(item) !== itemType)) {
+    if (
+      itemType &&
+      (value as unknown[]).some((item) => !matchesSchemaType(itemType, jsonType(item)))
+    ) {
       throw new Error(`Argument '${field}' must contain only ${itemType} items`);
     }
     const valueType =
       typeof schema.additionalProperties === "object" ? schema.additionalProperties.type : undefined;
-    if (valueType && Object.values(value as object).some((v) => jsonType(v) !== valueType)) {
+    if (
+      valueType &&
+      Object.values(value as object).some((v) => !matchesSchemaType(valueType, jsonType(v)))
+    ) {
       throw new Error(`Argument '${field}' must map keys to ${valueType} values`);
+    }
+  }
+
+  if (tool.name === "ring0_write_file") {
+    const hasContent = typeof args.content === "string";
+    const hasBase64 = typeof args.content_base64 === "string";
+    if (!hasContent && !hasBase64) {
+      throw new Error("Provide either 'content' or 'content_base64' for ring0_write_file");
+    }
+  }
+
+  if (tool.name === "ring0_desktop_input") {
+    const action = typeof args.action === "string" ? args.action : "";
+    if (
+      (action === "mouse_move" || action === "mouse_click") &&
+      (typeof args.x !== "number" || typeof args.y !== "number")
+    ) {
+      throw new Error(`${action} requires integer arguments 'x' and 'y'`);
+    }
+    if (action === "type_text" && typeof args.text !== "string") {
+      throw new Error("type_text requires string argument 'text'");
+    }
+    if (action === "key_press" && typeof args.key !== "string") {
+      throw new Error("key_press requires string argument 'key'");
+    }
+    if (
+      action === "scroll" &&
+      (typeof args.x !== "number" ||
+        typeof args.y !== "number" ||
+        typeof args.delta_y !== "number")
+    ) {
+      throw new Error("scroll requires integer arguments 'x', 'y', and 'delta_y'");
     }
   }
 }
 
-function requireString(args: Record<string, unknown>, field: string): string {
-  const value = args[field];
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`Missing required string argument '${field}'`);
+function readLocalCredentialsFallback(): { apiKey?: string; apiUrl?: string } {
+  try {
+    const credPath = path.join(os.homedir(), ".ring0", "credentials.json");
+    if (!fs.existsSync(credPath)) return {};
+    const parsed = JSON.parse(fs.readFileSync(credPath, "utf8")) as {
+      api_key?: unknown;
+      api_url?: unknown;
+    };
+    return {
+      apiKey: typeof parsed.api_key === "string" && parsed.api_key.trim() ? parsed.api_key.trim() : undefined,
+      apiUrl: typeof parsed.api_url === "string" && parsed.api_url.trim() ? parsed.api_url.trim() : undefined,
+    };
+  } catch {
+    return {};
   }
-  return value;
 }
 
-function optionalString(args: Record<string, unknown>, field: string): string | undefined {
-  const value = args[field];
-  return typeof value === "string" ? value : undefined;
-}
+function parseSsePayload(rawText: string): {
+  events: Array<{ event: string; data: unknown }>;
+  text: string;
+} {
+  const events: Array<{ event: string; data: unknown }> = [];
+  const textParts: string[] = [];
+  let eventName = "message";
+  let dataLines: string[] = [];
 
-function optionalNumber(args: Record<string, unknown>, field: string): number | undefined {
-  const value = args[field];
-  return typeof value === "number" ? value : undefined;
-}
+  const flush = () => {
+    if (dataLines.length === 0) return;
+    const raw = dataLines.join("\n");
+    let parsed: unknown = raw;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      // plain text frame
+    }
+    events.push({ event: eventName, data: parsed });
+    if (typeof parsed === "string") {
+      textParts.push(parsed);
+    } else if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      if (typeof obj.delta === "string") textParts.push(obj.delta);
+      else if (typeof obj.text === "string") textParts.push(obj.text);
+      else if (typeof obj.content === "string") textParts.push(obj.content);
+    }
+    eventName = "message";
+    dataLines = [];
+  };
 
-function optionalBoolean(args: Record<string, unknown>, field: string): boolean | undefined {
-  const value = args[field];
-  return typeof value === "boolean" ? value : undefined;
-}
-
-function optionalStringRecord(
-  args: Record<string, unknown>,
-  field: string,
-): Record<string, string> | undefined {
-  const value = args[field];
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
+  for (const line of rawText.split(/\r?\n/)) {
+    if (line === "") {
+      flush();
+      continue;
+    }
+    if (line.startsWith(":")) continue;
+    const idx = line.indexOf(":");
+    const field = idx === -1 ? line : line.slice(0, idx);
+    let val = idx === -1 ? "" : line.slice(idx + 1);
+    if (val.startsWith(" ")) val = val.slice(1);
+    if (field === "event") eventName = val || "message";
+    else if (field === "data") dataLines.push(val);
   }
-  return value as Record<string, string>;
-}
+  flush();
 
-function optionalStringArray(args: Record<string, unknown>, field: string): string[] | undefined {
-  const value = args[field];
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
-  return value.filter((item): item is string => typeof item === "string");
+  return { events, text: textParts.join("") };
 }
 
 function jsonTextResult(payload: unknown): McpCallToolResult {
@@ -566,16 +316,42 @@ function jsonTextResult(payload: unknown): McpCallToolResult {
  */
 export class Ring0McpServer {
   readonly client: Ring0Client;
+  readonly activeTools: readonly McpToolDefinition[];
+  private readonly _activeToolEntries: Map<string, CatalogToolEntry>;
   initialized: boolean;
 
   constructor(options: Ring0McpServerOptions = {}) {
-    this.client =
-      options.client ??
-      new Ring0Client({
-        apiUrl: options.apiUrl,
-        edgeUrl: options.edgeUrl,
-        apiKey: options.apiKey,
+    if (options.client) {
+      this.client = options.client;
+    } else {
+      const fallback =
+        !options.apiKey && !process.env.RING0_API_KEY ? readLocalCredentialsFallback() : {};
+      this.client = new Ring0Client({
+        apiUrl: options.apiUrl ?? process.env.RING0_API_URL ?? fallback.apiUrl,
+        edgeUrl: options.edgeUrl ?? process.env.RING0_EDGE_URL,
+        apiKey: options.apiKey ?? process.env.RING0_API_KEY ?? fallback.apiKey,
       });
+    }
+
+    const rawToolsets =
+      options.toolsets ??
+      (process.env.RING0_MCP_TOOLSETS
+        ? process.env.RING0_MCP_TOOLSETS.split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined);
+
+    const filterSet =
+      rawToolsets && rawToolsets.length > 0
+        ? new Set(rawToolsets.map((s) => s.toLowerCase()))
+        : null;
+
+    const entries = filterSet
+      ? ALL_CATALOG_ENTRIES.filter((entry) => filterSet.has(entry.toolset.toLowerCase()))
+      : ALL_CATALOG_ENTRIES;
+
+    this._activeToolEntries = new Map(entries.map((entry) => [entry.name, entry]));
+    this.activeTools = entries.map(toPublicToolDefinition);
     this.initialized = false;
   }
 
@@ -647,7 +423,7 @@ export class Ring0McpServer {
       } else if (method === "ping") {
         result = {};
       } else if (method === "tools/list") {
-        result = { tools: TOOLS };
+        result = { tools: this.activeTools };
       } else if (method === "tools/call") {
         const toolName = params?.name;
         const toolArgs =
@@ -656,7 +432,7 @@ export class Ring0McpServer {
           !Array.isArray(params.arguments)
             ? (params.arguments as Record<string, unknown>)
             : {};
-        if (typeof toolName !== "string" || !TOOL_NAMES.has(toolName)) {
+        if (typeof toolName !== "string" || !this._activeToolEntries.has(toolName)) {
           return {
             jsonrpc: "2.0",
             id,
@@ -714,164 +490,99 @@ export class Ring0McpServer {
     args: Record<string, unknown>,
   ): Promise<McpCallToolResult> {
     try {
-      const tool = TOOLS.find((t) => t.name === name);
-      if (tool) validateArguments(tool, args);
-      switch (name) {
-        case "ring0_create_sandbox": {
-          const sbx = await this.client.createSandbox({
-            name: optionalString(args, "name"),
-            size: optionalString(args, "size") as SandboxSize | undefined,
-            nested_kvm: optionalBoolean(args, "nested_kvm"),
-            from_snapshot: optionalString(args, "from_snapshot"),
-            idle_hibernate_secs: optionalNumber(args, "idle_hibernate_secs"),
-            hard_ttl_secs: optionalNumber(args, "hard_ttl_secs"),
-            ttl_action: optionalString(args, "ttl_action") as TtlAction | undefined,
-            env_vars: optionalStringRecord(args, "env_vars"),
-            ssh_authorized_keys: optionalStringArray(args, "ssh_authorized_keys"),
-            network_policy: args.network_policy as NetworkPolicy | undefined,
-            idempotency_key: optionalString(args, "idempotency_key"),
-          });
-          return jsonTextResult(sbx);
-        }
+      const entry = this._activeToolEntries.get(name) ?? ENTRY_BY_NAME.get(name);
+      if (!entry) {
+        throw new Error(`Unsupported tool: ${name}`);
+      }
+      validateArguments(entry, args);
 
-        case "ring0_list_sandboxes": {
-          const list = await this.client.listSandboxes();
-          return jsonTextResult(list);
+      const consumed = new Set<string>();
+      const pathValues: Record<string, string> = {};
+      let resolvedPath = entry.http.path;
+      for (const [placeholder, argKey] of Object.entries(entry.http.pathParams)) {
+        const val = args[argKey];
+        if (val === undefined || val === null) {
+          throw new Error(`Missing required path parameter '${argKey}'`);
         }
+        const strVal = String(val);
+        pathValues[argKey] = strVal;
+        consumed.add(argKey);
+        resolvedPath = resolvedPath.replace(`{${placeholder}}`, encodeURIComponent(strVal));
+      }
 
-        case "ring0_exec": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const cmd = requireString(args, "cmd");
-          const res = await this.client.exec(sandboxId, {
-            cmd,
-            cwd: optionalString(args, "cwd"),
-            env: optionalStringRecord(args, "env"),
-            timeout_secs: optionalNumber(args, "timeout_secs"),
-            stdin: optionalString(args, "stdin"),
-            max_output_bytes: optionalNumber(args, "max_output_bytes"),
-            idempotency_key: optionalString(args, "idempotency_key"),
-          });
-          return jsonTextResult(res);
-        }
-
-        case "ring0_start_run": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const cmd = requireString(args, "cmd");
-          const res = await this.client.startRun(sandboxId, {
-            cmd,
-            cwd: optionalString(args, "cwd"),
-            env: optionalStringRecord(args, "env"),
-            timeout_secs: optionalNumber(args, "timeout_secs"),
-            max_output_bytes: optionalNumber(args, "max_output_bytes"),
-            idempotency_key: optionalString(args, "idempotency_key"),
-          });
-          return jsonTextResult(res);
-        }
-
-        case "ring0_get_run": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const runId = requireString(args, "run_id");
-          const res = await this.client.getRun(sandboxId, runId);
-          return jsonTextResult(res);
-        }
-
-        case "ring0_read_run_output": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const runId = requireString(args, "run_id");
-          const res = await this.client.readRunOutput(sandboxId, runId, {
-            offset: optionalNumber(args, "offset"),
-            limit: optionalNumber(args, "limit"),
-            wait_ms: optionalNumber(args, "wait_ms"),
-          });
-          return jsonTextResult(res);
-        }
-
-        case "ring0_cancel_run": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const runId = requireString(args, "run_id");
-          const res = await this.client.cancelRun(sandboxId, runId);
-          return jsonTextResult(res);
-        }
-
-        case "ring0_read_file": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const filePath = requireString(args, "path");
-          const res = await this.client.readFile(sandboxId, filePath, {
-            max_bytes: optionalNumber(args, "max_bytes"),
-            raw: false,
-          });
-          return jsonTextResult(res);
-        }
-
-        case "ring0_write_file": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const filePath = requireString(args, "path");
-          const content = optionalString(args, "content");
-          const contentBase64 = optionalString(args, "content_base64");
-          if (content === undefined && contentBase64 === undefined) {
-            throw new Error("Provide either 'content' or 'content_base64' for ring0_write_file");
+      const query: Record<string, string | number | boolean | undefined> = {};
+      let hasQuery = false;
+      for (const [wireKey, argKey] of Object.entries(entry.http.queryParams)) {
+        consumed.add(argKey);
+        const val = args[argKey];
+        if (val !== undefined && val !== null) {
+          if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+            query[wireKey] = val;
+            hasQuery = true;
           }
-          const res = await this.client.writeFile(sandboxId, {
-            path: filePath,
-            content,
-            content_base64: contentBase64,
-            mode: optionalNumber(args, "mode"),
-          });
-          return jsonTextResult(res);
         }
+      }
 
-        case "ring0_hibernate": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const res = await this.client.hibernateSandbox(sandboxId, {
-            archive: optionalBoolean(args, "archive"),
-          });
-          return jsonTextResult(res);
+      const headers: Record<string, string> = {};
+      for (const [headerName, argKey] of Object.entries(entry.http.headerParams)) {
+        consumed.add(argKey);
+        const val = args[argKey];
+        if (typeof val === "string" && val.trim().length > 0) {
+          headers[headerName] = val.trim();
         }
+      }
 
-        case "ring0_wake": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const res = await this.client.wakeSandbox(sandboxId, {
-            reason: optionalString(args, "reason") as WakeReason | undefined,
-          });
-          return jsonTextResult(res);
+      const allowsBody =
+        entry.http.method === "POST" ||
+        entry.http.method === "PUT" ||
+        entry.http.method === "PATCH";
+      let body: Record<string, unknown> | undefined;
+      if (allowsBody) {
+        const payload: Record<string, unknown> = {};
+        for (const [argKey, val] of Object.entries(args)) {
+          if (consumed.has(argKey) || val === undefined || val === null) continue;
+          const wireKey = entry.http.bodyFields[argKey] ?? argKey;
+          payload[wireKey] = val;
         }
+        body = payload;
+      }
 
-        case "ring0_fork": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const forked = await this.client.forkSandbox(sandboxId, {
-            name: optionalString(args, "name"),
-            mode: optionalString(args, "mode") as ForkMode | undefined,
-            network_policy: args.network_policy as NetworkPolicy | undefined,
-            idempotency_key: optionalString(args, "idempotency_key"),
-          });
-          return jsonTextResult(forked);
-        }
+      const timeoutSecs = typeof args.timeout_secs === "number" ? args.timeout_secs : undefined;
+      const timeoutMs =
+        timeoutSecs !== undefined && timeoutSecs > 0
+          ? Math.max(this.client.timeoutMs, (timeoutSecs + 15) * 1000)
+          : undefined;
 
-        case "ring0_list_approvals": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const approvals = await this.client.listApprovals(sandboxId);
-          return jsonTextResult(approvals);
-        }
+      if (entry.http.responseMode === "sse_collect") {
+        const resp = await this._rawRequest<Response>(entry.http.method, resolvedPath, {
+          body,
+          query: hasQuery ? query : undefined,
+          headers: { ...headers, Accept: "text/event-stream" },
+          responseType: "raw",
+          timeoutMs,
+        });
+        const rawText = await resp.text();
+        return jsonTextResult(parseSsePayload(rawText));
+      }
 
-        case "ring0_resolve_approval": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const approvalId = requireString(args, "approval_id");
-          if (typeof args.approved !== "boolean") {
-            throw new Error("Missing required boolean argument 'approved'");
-          }
-          const res = await this.client.resolveApproval(sandboxId, approvalId, {
-            approved: args.approved,
-            reason: optionalString(args, "reason"),
-          });
-          return jsonTextResult(res);
-        }
+      const data = await this._rawRequest<unknown>(entry.http.method, resolvedPath, {
+        body,
+        query: hasQuery ? query : undefined,
+        headers,
+        responseType: "json",
+        timeoutMs,
+      });
 
-        case "ring0_desktop_screenshot": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const format = (optionalString(args, "format") ?? "png") as ScreenshotFormat;
-          const shot = await this.client.desktopScreenshot(sandboxId, { format, raw: false });
-          const mimeType =
-            String(shot.format || format).toLowerCase() === "webp" ? "image/webp" : "image/png";
+      if (entry.http.responseMode === "image" && data && typeof data === "object") {
+        const shot = data as {
+          format?: string;
+          image_base64?: string;
+          bytes?: number;
+          duration_ms?: number;
+        };
+        if (typeof shot.image_base64 === "string" && shot.image_base64.length > 0) {
+          const fmt = String(shot.format || args.format || "png").toLowerCase();
+          const mimeType = fmt === "webp" ? "image/webp" : "image/png";
           return {
             content: [
               {
@@ -883,8 +594,8 @@ export class Ring0McpServer {
                 type: "text",
                 text: JSON.stringify(
                   {
-                    sandbox_id: sandboxId,
-                    format: shot.format,
+                    sandbox_id: pathValues.sandbox_id ?? args.sandbox_id,
+                    format: shot.format ?? fmt,
                     bytes: shot.bytes,
                     duration_ms: shot.duration_ms,
                   },
@@ -896,70 +607,16 @@ export class Ring0McpServer {
             isError: false,
           };
         }
-
-        case "ring0_desktop_input": {
-          const sandboxId = requireString(args, "sandbox_id");
-          const action = requireString(args, "action");
-          let payload: DesktopInputAction;
-          switch (action) {
-            case "mouse_move": {
-              const x = optionalNumber(args, "x");
-              const y = optionalNumber(args, "y");
-              if (x === undefined || y === undefined) {
-                throw new Error("mouse_move requires integer arguments 'x' and 'y'");
-              }
-              payload = { action: "mouse_move", x, y };
-              break;
-            }
-            case "mouse_click": {
-              const x = optionalNumber(args, "x");
-              const y = optionalNumber(args, "y");
-              if (x === undefined || y === undefined) {
-                throw new Error("mouse_click requires integer arguments 'x' and 'y'");
-              }
-              payload = {
-                action: "mouse_click",
-                x,
-                y,
-                button: optionalNumber(args, "button"),
-                count: optionalNumber(args, "count"),
-              };
-              break;
-            }
-            case "type_text": {
-              payload = { action: "type_text", text: requireString(args, "text") };
-              break;
-            }
-            case "key_press": {
-              payload = { action: "key_press", key: requireString(args, "key") };
-              break;
-            }
-            case "scroll": {
-              const x = optionalNumber(args, "x");
-              const y = optionalNumber(args, "y");
-              const delta_y = optionalNumber(args, "delta_y");
-              if (x === undefined || y === undefined || delta_y === undefined) {
-                throw new Error("scroll requires integer arguments 'x', 'y', and 'delta_y'");
-              }
-              payload = { action: "scroll", x, y, delta_y };
-              break;
-            }
-            default:
-              throw new Error(`Unsupported desktop input action '${action}'`);
-          }
-          const res = await this.client.desktopInput(sandboxId, payload);
-          return jsonTextResult(res);
-        }
-
-        case "ring0_destroy_sandbox": {
-          const sandboxId = requireString(args, "sandbox_id");
-          await this.client.destroySandbox(sandboxId);
-          return jsonTextResult({ sandbox_id: sandboxId, destroyed: true });
-        }
-
-        default:
-          throw new Error(`Unsupported tool: ${name}`);
       }
+
+      if (data === undefined || data === null) {
+        if (entry.name === "ring0_destroy_sandbox") {
+          return jsonTextResult({ sandbox_id: pathValues.sandbox_id, destroyed: true });
+        }
+        return jsonTextResult({ ok: true, ...pathValues });
+      }
+
+      return jsonTextResult(data);
     } catch (err: unknown) {
       const detail =
         err instanceof Ring0Error
@@ -976,6 +633,129 @@ export class Ring0McpServer {
         content: [{ type: "text", text: JSON.stringify(detail, null, 2) }],
         isError: true,
       };
+    }
+  }
+
+  private async _rawRequest<T>(
+    method: string,
+    apiPath: string,
+    opts: {
+      body?: Record<string, unknown>;
+      query?: Record<string, string | number | boolean | undefined>;
+      headers?: Record<string, string>;
+      responseType: "json" | "raw";
+      timeoutMs?: number;
+    },
+  ): Promise<T> {
+    const capable = this.client as Ring0Client & {
+      rawRequest?: <R = unknown>(
+        method: string,
+        path: string,
+        options?: {
+          body?: unknown;
+          query?: Record<string, string | number | boolean | undefined>;
+          headers?: Record<string, string>;
+          responseType?: "json" | "raw" | "bytes" | "text" | "void";
+          timeoutMs?: number;
+        },
+      ) => Promise<R>;
+    };
+
+    if (typeof capable.rawRequest === "function") {
+      return capable.rawRequest<T>(method, apiPath, opts);
+    }
+
+    // Backwards-compatible fallback when paired with @ring0/sdk 0.5.x before rawRequest is published.
+    const cleanPath = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
+    const fullPath =
+      cleanPath === "/api/v1" || cleanPath.startsWith("/api/v1/")
+        ? cleanPath
+        : `/api/v1${cleanPath}`;
+    const url = new URL(`${this.client.apiUrl}${fullPath}`);
+    if (opts.query) {
+      for (const [k, v] of Object.entries(opts.query)) {
+        if (v !== undefined) {
+          url.searchParams.set(k, String(v));
+        }
+      }
+    }
+
+    const reqHeaders: Record<string, string> = {
+      Accept: "application/json",
+      ...(opts.headers ?? {}),
+    };
+    if (this.client.apiKey && !reqHeaders.Authorization && !reqHeaders.authorization) {
+      reqHeaders.Authorization = `Bearer ${this.client.apiKey}`;
+    }
+
+    let encodedBody: string | undefined;
+    if (opts.body !== undefined) {
+      reqHeaders["Content-Type"] = reqHeaders["Content-Type"] ?? "application/json";
+      encodedBody = JSON.stringify(opts.body);
+    }
+
+    const timeoutMs = opts.timeoutMs ?? this.client.timeoutMs;
+    const controller = new AbortController();
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs)
+        : undefined;
+    const fetchFn =
+      (this.client as unknown as { _fetch?: typeof globalThis.fetch })._fetch ?? globalThis.fetch;
+
+    try {
+      const resp = await fetchFn(url.toString(), {
+        method,
+        headers: reqHeaders,
+        body: encodedBody,
+        signal: controller.signal,
+      });
+
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => "");
+        let parsed: Record<string, unknown> | undefined;
+        try {
+          const obj = text ? (JSON.parse(text) as unknown) : undefined;
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            parsed = obj as Record<string, unknown>;
+          }
+        } catch {
+          // non-JSON error body
+        }
+        const code =
+          typeof parsed?.error === "string" ? parsed.error : `http_${resp.status}`;
+        const message =
+          typeof parsed?.message === "string"
+            ? parsed.message
+            : typeof parsed?.detail === "string"
+              ? parsed.detail
+              : text.trim() || `HTTP ${resp.status}`;
+        throw new Ring0Error(message, {
+          status: resp.status,
+          code,
+          body: parsed ?? text,
+          method,
+          path: cleanPath,
+        });
+      }
+
+      if (opts.responseType === "raw") {
+        return resp as unknown as T;
+      }
+
+      if (resp.status === 204) {
+        return undefined as unknown as T;
+      }
+
+      const text = await resp.text();
+      if (!text.trim()) {
+        return undefined as unknown as T;
+      }
+      return JSON.parse(text) as T;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
     }
   }
 

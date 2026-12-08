@@ -1,5 +1,6 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { spawn } from "node:child_process";
@@ -302,6 +303,34 @@ function startMockApi(): Promise<MockApi> {
         }
       }
 
+      if (method === "GET" && pathname === "/api/v1/oauth/grants") {
+        send(200, {
+          grants: [
+            {
+              id: "og-1",
+              client_id: "r0_cid_test",
+              client_name: "Claude Desktop",
+              user_email: "dev@ring0.run",
+              org_id: "org-1",
+              scopes: ["sandboxes:read"],
+              resource: "https://api.ring0.run/mcp",
+              created_at_unix: 1700000000,
+            },
+          ],
+        });
+        return;
+      }
+
+      if (method === "DELETE" && pathname === "/api/v1/oauth/grants/og-1") {
+        send(200, { revoked: true, id: "og-1", client_name: "Claude Desktop" });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/billing/balance") {
+        send(200, { credits_remaining_usd: 42.5, plan_tier: "pro" });
+        return;
+      }
+
       send(404, { error: "not_found", message: `unhandled ${method} ${pathname}` });
     });
   });
@@ -393,7 +422,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 17 tools, and executes full sandbox + durable run + file + desktop + Safe YOLO flows", async () => {
+  it("completes MCP handshake, lists all 125 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -411,10 +440,13 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.equal(listResp.id, 2);
     const listedTools = listResp.result.tools as Array<{
       name: string;
+      annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    const toolNames = listedTools.map((t) => t.name);
-    assert.deepEqual(toolNames, [
+    assert.equal(listedTools.length, 125, `expected 125 canonical MCP tools, got ${listedTools.length}`);
+    const toolNames = new Set(listedTools.map((t) => t.name));
+    assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
+    for (const legacy of [
       "ring0_create_sandbox",
       "ring0_list_sandboxes",
       "ring0_exec",
@@ -432,7 +464,28 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_desktop_screenshot",
       "ring0_desktop_input",
       "ring0_destroy_sandbox",
-    ]);
+      "ring0_list_oauth_grants",
+      "ring0_revoke_oauth_grant",
+      "ring0_get_balance",
+      "ring0_list_races",
+      "ring0_list_stacks",
+      "ring0_list_volumes",
+      "ring0_list_org_receipts",
+    ]) {
+      assert.ok(toolNames.has(legacy), `missing expected tool '${legacy}'`);
+    }
+    for (const t of listedTools) {
+      assert.ok(t.annotations && typeof t.annotations.readOnlyHint === "boolean", `missing annotations on ${t.name}`);
+    }
+
+    // Verify local tools.json is byte-for-byte identical to canonical contracts/mcp/tools.json in monorepo
+    const canonicalPath = path.resolve(PKG_ROOT, "..", "..", "contracts", "mcp", "tools.json");
+    if (fs.existsSync(canonicalPath)) {
+      const canonical = fs.readFileSync(canonicalPath, "utf8");
+      const local = fs.readFileSync(path.join(PKG_ROOT, "src", "tools.json"), "utf8");
+      assert.equal(local, canonical, "packages/mcp-server/src/tools.json must match contracts/mcp/tools.json byte-for-byte");
+    }
+
     const createTool = listedTools.find((t) => t.name === "ring0_create_sandbox");
     assert.ok(createTool);
     assert.equal("region" in createTool.inputSchema.properties, false);
@@ -572,6 +625,28 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     });
     assert.equal(missingResp.result.isError, true);
     assert.equal(JSON.parse(missingResp.result.content[0].text as string).status, 404);
+
+    // Exercise newly synced parity tools (OAuth grants + billing balance)
+    const grantsResp = await mcp.sendRequest(15, "tools/call", {
+      name: "ring0_list_oauth_grants",
+      arguments: {},
+    });
+    assert.equal(grantsResp.result.isError, false);
+    assert.equal(JSON.parse(grantsResp.result.content[0].text as string).grants[0].client_name, "Claude Desktop");
+
+    const revokeGrantResp = await mcp.sendRequest(16, "tools/call", {
+      name: "ring0_revoke_oauth_grant",
+      arguments: { grant_id: "og-1" },
+    });
+    assert.equal(revokeGrantResp.result.isError, false);
+    assert.equal(JSON.parse(revokeGrantResp.result.content[0].text as string).revoked, true);
+
+    const balResp = await mcp.sendRequest(17, "tools/call", {
+      name: "ring0_get_balance",
+      arguments: {},
+    });
+    assert.equal(balResp.result.isError, false);
+    assert.equal(JSON.parse(balResp.result.content[0].text as string).plan_tier, "pro");
 
     const unknownResp = await mcp.sendRequest(14, "unknown/method", {});
     assert.equal(unknownResp.error.code, -32601);
