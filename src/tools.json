@@ -58,7 +58,7 @@
           },
           "idle_hibernate_secs": {
             "type": "integer",
-            "description": "Auto-hibernate idle timeout in seconds (0 disables)."
+            "description": "Auto-hibernate idle timeout in seconds (defaults to 900 on Free and 1800 on paid plans; 0 disables)."
           },
           "hard_ttl_secs": {
             "type": "integer",
@@ -116,6 +116,14 @@
               "type": "object"
             },
             "description": "Optional CoW volume mounts ({volume, revision, mount_path, read_only})."
+          },
+          "rewind_buffer_size": {
+            "type": "integer",
+            "description": "Optional circular rewind checkpoint ring size (0 disabled, max 16)."
+          },
+          "auto_checkpoint_on_exec": {
+            "type": "boolean",
+            "description": "Automatically capture a checkpoint before exec/run when rewind_buffer_size > 0."
           }
         },
         "additionalProperties": false
@@ -443,6 +451,10 @@
           "idempotency_key": {
             "type": "string",
             "description": "Optional caller-generated Idempotency-Key (24h retention)."
+          },
+          "from_checkpoint_id": {
+            "type": "string",
+            "description": "Optional checkpoint ID on the source sandbox to branch from."
           }
         },
         "additionalProperties": false,
@@ -803,6 +815,14 @@
           "idempotency_key": {
             "type": "string",
             "description": "Optional caller-generated Idempotency-Key (24h retention)."
+          },
+          "freeze_on_failure": {
+            "type": "boolean",
+            "description": "Freeze a live crash artifact and signed execution receipt automatically if the run fails or times out."
+          },
+          "freeze_ttl_hours": {
+            "type": "integer",
+            "description": "Retention TTL in hours for an auto-frozen crash artifact (1 to 168, default 48)."
           }
         },
         "additionalProperties": false,
@@ -2544,6 +2564,10 @@
           "network_policy": {
             "type": "object",
             "description": "Optional Safe YOLO network policy override for branches."
+          },
+          "from_checkpoint_id": {
+            "type": "string",
+            "description": "Optional checkpoint ID on the source sandbox to branch all race arms from."
           }
         },
         "additionalProperties": false,
@@ -5241,6 +5265,550 @@
         "type": "object",
         "properties": {},
         "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_freeze_debug_artifact",
+      "toolset": "receipts",
+      "description": "Freeze a detached crash debug artifact (RAM, disk, and recent redacted egress trace) for a sandbox and issue a signed execution receipt referencing it.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/sandboxes/{id}/freeze-debug",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID to freeze."
+          },
+          "include_ram": {
+            "type": "boolean",
+            "description": "Include live memory state in the frozen debug artifact (default true)."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Short failure or debugging reason stored in the receipt."
+          },
+          "exit_code": {
+            "type": "integer",
+            "description": "Optional failing process exit code."
+          },
+          "ttl_hours": {
+            "type": "integer",
+            "description": "Retention TTL in hours (1 to 168, default 48)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_debug_fork_receipt",
+      "toolset": "receipts",
+      "description": "Fork an isolated live debugging sandbox from a frozen crash artifact attached to a signed execution receipt.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/receipts/{receipt_id}/debug-fork",
+        "pathParams": {
+          "receipt_id": "receipt_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "receipt_id": {
+            "type": "string",
+            "description": "Signed execution receipt ID (or debug artifact ID) to fork from."
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional name for the forked debugging sandbox."
+          },
+          "network_policy": {
+            "type": "object",
+            "description": "Optional network policy override (defaults to strict outbound deny for safe debugging)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "receipt_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_list_debug_artifacts",
+      "toolset": "receipts",
+      "description": "List active detached crash debug artifacts in the active organization.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/debug-artifacts",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_delete_debug_artifact",
+      "toolset": "receipts",
+      "description": "Delete a detached crash debug artifact and reclaim its storage.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/debug-artifacts/{artifact_id}",
+        "pathParams": {
+          "artifact_id": "artifact_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "empty"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "artifact_id": {
+            "type": "string",
+            "description": "Debug artifact ID to delete."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "artifact_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_reset_doom_loop",
+      "toolset": "network",
+      "description": "Reset Safe YOLO doom-loop guardrail counters and clear a triggered latch for a sandbox.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/sandboxes/{id}/doom-loop/reset",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_create_checkpoint",
+      "toolset": "sandboxes",
+      "description": "Capture an atomic RAM and disk checkpoint in a sandbox's circular rewind buffer.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/sandboxes/{id}/checkpoints",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional human-readable label describing the checkpoint boundary."
+          },
+          "include_ram": {
+            "type": "boolean",
+            "description": "Include live memory state in the checkpoint (default true)."
+          },
+          "trigger": {
+            "type": "string",
+            "description": "Optional checkpoint trigger label (default manual)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_list_checkpoints",
+      "toolset": "sandboxes",
+      "description": "List semantic rewind checkpoints stored in a sandbox's circular checkpoint buffer.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/sandboxes/{id}/checkpoints",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_rewind_sandbox",
+      "toolset": "sandboxes",
+      "description": "Rewind a sandbox's live memory and disk back to a prior checkpoint in place, or branch a new fork from that checkpoint when fork_name is set.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/sandboxes/{id}/rewind",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "checkpoint_id": {
+            "type": "string",
+            "description": "Specific checkpoint ID to rewind to."
+          },
+          "steps": {
+            "type": "integer",
+            "description": "Number of checkpoints to step back when checkpoint_id is omitted (1 = latest checkpoint)."
+          },
+          "fork_name": {
+            "type": "string",
+            "description": "Optional name to branch a new sandbox from the checkpoint instead of rewinding in place."
+          },
+          "network_policy": {
+            "type": "object",
+            "description": "Optional network policy override when branching via fork_name."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_delete_checkpoint",
+      "toolset": "sandboxes",
+      "description": "Delete a specific semantic rewind checkpoint from a sandbox.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/sandboxes/{id}/checkpoints/{checkpoint_id}",
+        "pathParams": {
+          "id": "sandbox_id",
+          "checkpoint_id": "checkpoint_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "empty"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "checkpoint_id": {
+            "type": "string",
+            "description": "Checkpoint ID to delete."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id",
+          "checkpoint_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_list_cassettes",
+      "toolset": "network",
+      "description": "List recorded Host-Gateway VCR egress cassettes in the active organization.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/cassettes",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_create_cassette",
+      "toolset": "network",
+      "description": "Create or upload a Host-Gateway VCR egress cassette for deterministic offline replay.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/cassettes",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Human-readable cassette name."
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional cassette description."
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional list of domains covered by this cassette."
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Optional pre-recorded HTTP exchange entries."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "ring0_get_cassette",
+      "toolset": "network",
+      "description": "Inspect a Host-Gateway VCR cassette including its scrubbed recorded HTTP exchanges.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/cassettes/{cassette_id}",
+        "pathParams": {
+          "cassette_id": "cassette_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cassette_id": {
+            "type": "string",
+            "description": "VCR cassette ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "cassette_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_delete_cassette",
+      "toolset": "network",
+      "description": "Delete a Host-Gateway VCR egress cassette.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/cassettes/{cassette_id}",
+        "pathParams": {
+          "cassette_id": "cassette_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "empty"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cassette_id": {
+            "type": "string",
+            "description": "VCR cassette ID to delete."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "cassette_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_flush_vcr",
+      "toolset": "network",
+      "description": "Flush newly recorded Host-Gateway VCR HTTP exchanges from a running sandbox into its persisted cassette.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/sandboxes/{id}/vcr/flush",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
       }
     }
   ]

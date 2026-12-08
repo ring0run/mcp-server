@@ -1,7 +1,7 @@
 /**
  * @ring0/mcp-server: MCP JSON-RPC 2.0 stdio server for ring0.run (zero third-party dependencies).
  *
- * Drives all 125 tools directly from the canonical `tools.json` manifest so local stdio
+ * Drives all 139 tools directly from the canonical `tools.json` manifest so local stdio
  * and hosted Streamable HTTP (`https://api.ring0.run/mcp`) stay at 100% API parity.
  */
 
@@ -47,6 +47,17 @@ export interface McpToolDefinition {
   };
 }
 
+export const IMPLEMENTED_HTTP_SPEC_KEYS = [
+  "method",
+  "path",
+  "pathParams",
+  "queryParams",
+  "headerParams",
+  "bodyFields",
+  "bodyRootArg",
+  "responseMode",
+] as const;
+
 interface CatalogHttpSpec {
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   path: string;
@@ -54,7 +65,8 @@ interface CatalogHttpSpec {
   queryParams: Record<string, string>;
   headerParams: Record<string, string>;
   bodyFields: Record<string, string>;
-  responseMode: "json" | "image" | "sse_collect";
+  bodyRootArg?: string;
+  responseMode: "json" | "image" | "sse_collect" | "empty";
 }
 
 interface CatalogToolEntry extends McpToolDefinition {
@@ -238,21 +250,105 @@ function validateArguments(tool: CatalogToolEntry, args: Record<string, unknown>
   }
 }
 
-function readLocalCredentialsFallback(): { apiKey?: string; apiUrl?: string } {
-  try {
-    const credPath = path.join(os.homedir(), ".ring0", "credentials.json");
-    if (!fs.existsSync(credPath)) return {};
-    const parsed = JSON.parse(fs.readFileSync(credPath, "utf8")) as {
-      api_key?: unknown;
-      api_url?: unknown;
-    };
-    return {
-      apiKey: typeof parsed.api_key === "string" && parsed.api_key.trim() ? parsed.api_key.trim() : undefined,
-      apiUrl: typeof parsed.api_url === "string" && parsed.api_url.trim() ? parsed.api_url.trim() : undefined,
-    };
-  } catch {
-    return {};
+const DEFAULT_CREDENTIAL_API_URL = "https://api.ring0.run";
+
+function normalizeApiUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, "");
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function resolveLocalCredentialsPaths(
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (p: string) => {
+    if (p && !candidates.includes(p)) candidates.push(p);
+  };
+
+  const configDir = env.RING0_CONFIG_DIR?.trim();
+  if (configDir) {
+    pushUnique(path.join(configDir, "credentials.json"));
   }
+  const xdgConfigHome = env.XDG_CONFIG_HOME?.trim();
+  if (xdgConfigHome) {
+    pushUnique(path.join(xdgConfigHome, "ring0", "credentials.json"));
+  }
+  const resolvedHome = env.HOME?.trim() || homeDir?.trim();
+  if (resolvedHome) {
+    pushUnique(path.join(resolvedHome, ".config", "ring0", "credentials.json"));
+    pushUnique(path.join(resolvedHome, ".ring0", "credentials.json"));
+  }
+  return candidates;
+}
+
+export function readLocalCredentialsFallback(
+  requestedApiUrl?: string,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): { apiKey?: string; apiUrl?: string } {
+  const targetUrl = requestedApiUrl?.trim() ? normalizeApiUrl(requestedApiUrl) : undefined;
+
+  for (const credPath of resolveLocalCredentialsPaths(env, homeDir)) {
+    try {
+      if (!fs.existsSync(credPath)) continue;
+      const parsed: unknown = JSON.parse(fs.readFileSync(credPath, "utf8"));
+      if (!isPlainObject(parsed)) continue;
+
+      // Current ring0-cli schema: { version, profiles: { "<normalized_api_url>": { api_key } } }
+      if (isPlainObject(parsed.profiles)) {
+        const validProfiles: Array<{ apiUrl: string; apiKey: string }> = [];
+        for (const [rawUrl, rawEntry] of Object.entries(parsed.profiles)) {
+          if (!isPlainObject(rawEntry)) continue;
+          const rawKey = rawEntry.api_key;
+          if (typeof rawKey !== "string" || !rawKey.trim()) continue;
+          const normUrl = normalizeApiUrl(rawUrl);
+          if (!normUrl) continue;
+          validProfiles.push({ apiUrl: normUrl, apiKey: rawKey.trim() });
+        }
+
+        if (targetUrl) {
+          const matched = validProfiles.find((p) => p.apiUrl === targetUrl);
+          if (matched) {
+            return { apiKey: matched.apiKey, apiUrl: matched.apiUrl };
+          }
+          continue;
+        }
+
+        const defaultProfile = validProfiles.find(
+          (p) => p.apiUrl === DEFAULT_CREDENTIAL_API_URL,
+        );
+        if (defaultProfile) {
+          return { apiKey: defaultProfile.apiKey, apiUrl: defaultProfile.apiUrl };
+        }
+        if (validProfiles.length === 1) {
+          return { apiKey: validProfiles[0].apiKey, apiUrl: validProfiles[0].apiUrl };
+        }
+        continue;
+      }
+
+      // Legacy flat schema: { api_key, api_url? }
+      const legacyKey =
+        typeof parsed.api_key === "string" && parsed.api_key.trim()
+          ? parsed.api_key.trim()
+          : undefined;
+      if (!legacyKey) continue;
+      const legacyUrl =
+        typeof parsed.api_url === "string" && parsed.api_url.trim()
+          ? normalizeApiUrl(parsed.api_url)
+          : undefined;
+      if (targetUrl && legacyUrl && legacyUrl !== targetUrl) {
+        continue;
+      }
+      return { apiKey: legacyKey, apiUrl: legacyUrl };
+    } catch {
+      // Ignore malformed or unreadable candidate and continue fallback chain.
+    }
+  }
+  return {};
 }
 
 function parseSsePayload(rawText: string): {
@@ -324,10 +420,13 @@ export class Ring0McpServer {
     if (options.client) {
       this.client = options.client;
     } else {
+      const requestedApiUrl = options.apiUrl ?? process.env.RING0_API_URL;
       const fallback =
-        !options.apiKey && !process.env.RING0_API_KEY ? readLocalCredentialsFallback() : {};
+        !options.apiKey && !process.env.RING0_API_KEY
+          ? readLocalCredentialsFallback(requestedApiUrl)
+          : {};
       this.client = new Ring0Client({
-        apiUrl: options.apiUrl ?? process.env.RING0_API_URL ?? fallback.apiUrl,
+        apiUrl: requestedApiUrl ?? fallback.apiUrl,
         edgeUrl: options.edgeUrl ?? process.env.RING0_EDGE_URL,
         apiKey: options.apiKey ?? process.env.RING0_API_KEY ?? fallback.apiKey,
       });
@@ -538,13 +637,25 @@ export class Ring0McpServer {
         entry.http.method === "PATCH";
       let body: Record<string, unknown> | undefined;
       if (allowsBody) {
-        const payload: Record<string, unknown> = {};
-        for (const [argKey, val] of Object.entries(args)) {
-          if (consumed.has(argKey) || val === undefined || val === null) continue;
-          const wireKey = entry.http.bodyFields[argKey] ?? argKey;
-          payload[wireKey] = val;
+        if (entry.http.bodyRootArg) {
+          const rootArgName = entry.http.bodyRootArg;
+          const rootVal = args[rootArgName];
+          if (!isPlainObject(rootVal)) {
+            throw new Error(
+              `Argument '${rootArgName}' for ${entry.name} must be a non-null JSON object`,
+            );
+          }
+          consumed.add(rootArgName);
+          body = rootVal;
+        } else {
+          const payload: Record<string, unknown> = {};
+          for (const [argKey, val] of Object.entries(args)) {
+            if (consumed.has(argKey) || val === undefined || val === null) continue;
+            const wireKey = entry.http.bodyFields[argKey] ?? argKey;
+            payload[wireKey] = val;
+          }
+          body = payload;
         }
-        body = payload;
       }
 
       const timeoutSecs = typeof args.timeout_secs === "number" ? args.timeout_secs : undefined;
@@ -569,7 +680,7 @@ export class Ring0McpServer {
         body,
         query: hasQuery ? query : undefined,
         headers,
-        responseType: "json",
+        responseType: entry.http.responseMode === "empty" ? "empty" : "json",
         timeoutMs,
       });
 
@@ -643,7 +754,7 @@ export class Ring0McpServer {
       body?: Record<string, unknown>;
       query?: Record<string, string | number | boolean | undefined>;
       headers?: Record<string, string>;
-      responseType: "json" | "raw";
+      responseType: "json" | "raw" | "empty";
       timeoutMs?: number;
     },
   ): Promise<T> {
@@ -743,7 +854,7 @@ export class Ring0McpServer {
         return resp as unknown as T;
       }
 
-      if (resp.status === 204) {
+      if (opts.responseType === "empty" || resp.status === 204) {
         return undefined as unknown as T;
       }
 

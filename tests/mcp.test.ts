@@ -2,10 +2,16 @@ import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import type { AddressInfo } from "node:net";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  IMPLEMENTED_HTTP_SPEC_KEYS,
+  Ring0McpServer,
+  readLocalCredentialsFallback,
+} from "../src/server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT =
@@ -19,10 +25,12 @@ const FAKE_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 interface MockApi {
   server: http.Server;
   baseUrl: string;
+  networkPolicyPuts: Array<{ sandboxId: string; body: Record<string, any> }>;
 }
 
 function startMockApi(): Promise<MockApi> {
   const sandboxes = new Map<string, Record<string, any>>();
+  const networkPolicyPuts: Array<{ sandboxId: string; body: Record<string, any> }> = [];
   let seq = 1;
 
   const server = http.createServer((req, res) => {
@@ -295,6 +303,40 @@ function startMockApi(): Promise<MockApi> {
           return;
         }
 
+        if (method === "POST" && rest === "checkpoints") {
+          send(201, {
+            checkpoint: {
+              id: "ckpt-mcp-1",
+              org_id: "org-1",
+              sandbox_id: id,
+              step_index: 1,
+              trigger: body.trigger ?? "manual",
+              label: body.label ?? "",
+              includes_ram: body.include_ram ?? true,
+              size_mib: 64,
+              zfs_snapshot_name: `tank/${id}@ckpt-mcp-1`,
+              created_at: "2026-01-01T00:00:00Z",
+              created_at_unix: 1700000010,
+            },
+            capture_ms: 42,
+            evicted_checkpoint_ids: [],
+          });
+          return;
+        }
+
+        if (method === "DELETE" && rest === "checkpoints/ckpt-mcp-1") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        if (method === "PUT" && rest === "network-policy") {
+          networkPolicyPuts.push({ sandboxId: id, body });
+          sbx.network_policy = body;
+          send(200, { sandbox_id: id, network_policy: body });
+          return;
+        }
+
         if (method === "DELETE" && rest === "") {
           sandboxes.delete(id);
           res.writeHead(204);
@@ -338,7 +380,7 @@ function startMockApi(): Promise<MockApi> {
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address() as AddressInfo;
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
+      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, networkPolicyPuts });
     });
   });
 }
@@ -422,7 +464,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 125 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 139 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -443,7 +485,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 125, `expected 125 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 139, `expected 139 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [
@@ -471,6 +513,20 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_list_stacks",
       "ring0_list_volumes",
       "ring0_list_org_receipts",
+      "ring0_freeze_debug_artifact",
+      "ring0_debug_fork_receipt",
+      "ring0_list_debug_artifacts",
+      "ring0_delete_debug_artifact",
+      "ring0_reset_doom_loop",
+      "ring0_create_checkpoint",
+      "ring0_list_checkpoints",
+      "ring0_rewind_sandbox",
+      "ring0_delete_checkpoint",
+      "ring0_list_cassettes",
+      "ring0_create_cassette",
+      "ring0_get_cassette",
+      "ring0_delete_cassette",
+      "ring0_flush_vcr",
     ]) {
       assert.ok(toolNames.has(legacy), `missing expected tool '${legacy}'`);
     }
@@ -489,6 +545,21 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     const createTool = listedTools.find((t) => t.name === "ring0_create_sandbox");
     assert.ok(createTool);
     assert.equal("region" in createTool.inputSchema.properties, false);
+    assert.equal("rewind_buffer_size" in createTool.inputSchema.properties, true);
+    assert.equal("auto_checkpoint_on_exec" in createTool.inputSchema.properties, true);
+
+    const forkTool = listedTools.find((t) => t.name === "ring0_fork");
+    assert.ok(forkTool);
+    assert.equal("from_checkpoint_id" in forkTool.inputSchema.properties, true);
+
+    const raceTool = listedTools.find((t) => t.name === "ring0_start_race");
+    assert.ok(raceTool);
+    assert.equal("from_checkpoint_id" in raceTool.inputSchema.properties, true);
+
+    const startRunTool = listedTools.find((t) => t.name === "ring0_start_run");
+    assert.ok(startRunTool);
+    assert.equal("freeze_on_failure" in startRunTool.inputSchema.properties, true);
+    assert.equal("freeze_ttl_hours" in startRunTool.inputSchema.properties, true);
 
     const createResp = await mcp.sendRequest(3, "tools/call", {
       name: "ring0_create_sandbox",
@@ -607,6 +678,20 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.equal(runCancelResp.result.isError, false);
     assert.equal(JSON.parse(runCancelResp.result.content[0].text as string).state, "cancelled");
 
+    const ckptCreateResp = await mcp.sendRequest(108, "tools/call", {
+      name: "ring0_create_checkpoint",
+      arguments: { sandbox_id: created.id, label: "before-migration", include_ram: true },
+    });
+    assert.equal(ckptCreateResp.result.isError, false);
+    assert.equal(JSON.parse(ckptCreateResp.result.content[0].text as string).checkpoint.id, "ckpt-mcp-1");
+
+    const ckptDeleteResp = await mcp.sendRequest(109, "tools/call", {
+      name: "ring0_delete_checkpoint",
+      arguments: { sandbox_id: created.id, checkpoint_id: "ckpt-mcp-1" },
+    });
+    assert.equal(ckptDeleteResp.result.isError, false);
+    assert.equal(JSON.parse(ckptDeleteResp.result.content[0].text as string).ok, true);
+
     const sandboxesResp = await mcp.sendRequest(11, "tools/call", {
       name: "ring0_list_sandboxes",
       arguments: {},
@@ -650,5 +735,203 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
 
     const unknownResp = await mcp.sendRequest(14, "unknown/method", {});
     assert.equal(unknownResp.error.code, -32601);
+  });
+
+  it("unwraps bodyRootArg for ring0_update_network_policy and validates all tools.json http spec keys", async () => {
+    // (a) Verify ring0_update_network_policy sends the exact unwrapped policy object, NOT { policy: ... }
+    const createResp = await mcp.sendRequest(201, "tools/call", {
+      name: "ring0_create_sandbox",
+      arguments: { name: "policy-target" },
+    });
+    assert.equal(createResp.result.isError, false);
+    const created = JSON.parse(createResp.result.content[0].text as string);
+
+    const expectedPolicy = {
+      outbound: "allow",
+      inbound: "ring0-only",
+      allow_domains: ["api.github.com", "registry.npmjs.org"],
+      doom_loop_guard: {
+        enabled: true,
+        max_spend_usd: 5,
+        action: "hibernate",
+      },
+    };
+    const putCountBefore = mock.networkPolicyPuts.length;
+    const updateResp = await mcp.sendRequest(202, "tools/call", {
+      name: "ring0_update_network_policy",
+      arguments: {
+        sandbox_id: created.id,
+        policy: expectedPolicy,
+      },
+    });
+    assert.equal(updateResp.result.isError, false);
+    assert.equal(mock.networkPolicyPuts.length, putCountBefore + 1);
+    const recorded = mock.networkPolicyPuts[mock.networkPolicyPuts.length - 1];
+    assert.equal(recorded.sandboxId, created.id);
+    assert.deepEqual(recorded.body, expectedPolicy);
+    assert.equal("policy" in recorded.body, false, "PUT body must NOT wrap policy inside { policy: ... }");
+
+    // Non-plain-object policy values must fail validation without hitting the API
+    for (const [reqId, badPolicy] of [
+      [203, ["api.github.com"]],
+      [204, null],
+      [205, "deny"],
+    ] as const) {
+      const badResp = await mcp.sendRequest(reqId, "tools/call", {
+        name: "ring0_update_network_policy",
+        arguments: {
+          sandbox_id: created.id,
+          policy: badPolicy,
+        },
+      });
+      assert.equal(badResp.result.isError, true, `expected validation error for policy=${JSON.stringify(badPolicy)}`);
+    }
+    assert.equal(mock.networkPolicyPuts.length, putCountBefore + 1);
+
+    // (b) Every key in any tool's http spec in src/tools.json must be implemented by server.ts
+    const catalogRaw = JSON.parse(
+      fs.readFileSync(path.join(PKG_ROOT, "src", "tools.json"), "utf8"),
+    ) as { tools: Array<{ name: string; http: Record<string, unknown> }> };
+    const knownKeys = new Set<string>(IMPLEMENTED_HTTP_SPEC_KEYS);
+    for (const tool of catalogRaw.tools) {
+      for (const key of Object.keys(tool.http)) {
+        assert.ok(
+          knownKeys.has(key),
+          `tools.json entry '${tool.name}' uses unimplemented http spec key '${key}'`,
+        );
+      }
+    }
+  });
+
+  it("resolves local credentials fallback in ring0-cli order for CLI profiles and legacy schema", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ring0-mcp-creds-"));
+    try {
+      const homeDir = path.join(tmpRoot, "home");
+      const xdgDir = path.join(tmpRoot, "xdg");
+      const customConfigDir = path.join(tmpRoot, "custom-config");
+      const defaultConfigDir = path.join(homeDir, ".config", "ring0");
+      const legacyDir = path.join(homeDir, ".ring0");
+      fs.mkdirSync(path.join(xdgDir, "ring0"), { recursive: true });
+      fs.mkdirSync(customConfigDir, { recursive: true });
+      fs.mkdirSync(defaultConfigDir, { recursive: true });
+      fs.mkdirSync(legacyDir, { recursive: true });
+
+      // 1. Legacy ~/.ring0/credentials.json works when newer paths do not exist
+      fs.writeFileSync(
+        path.join(legacyDir, "credentials.json"),
+        JSON.stringify({ api_key: "ring0_legacy_key", api_url: "https://legacy.ring0.test/" }),
+      );
+      assert.deepEqual(
+        readLocalCredentialsFallback(undefined, { HOME: homeDir }, homeDir),
+        { apiKey: "ring0_legacy_key", apiUrl: "https://legacy.ring0.test" },
+      );
+
+      // 2. ~/.config/ring0/credentials.json (real CLI schema) takes precedence over legacy
+      fs.writeFileSync(
+        path.join(defaultConfigDir, "credentials.json"),
+        JSON.stringify({
+          version: 1,
+          profiles: {
+            "https://api.ring0.run": {
+              api_key: "ring0_prod_profile_key",
+              auth_method: "browser_login",
+              key_id: "key-1",
+              saved_at_unix: 1760000000,
+            },
+            "http://127.0.0.1:8080": {
+              api_key: "ring0_local_profile_key",
+              auth_method: "api_key",
+              saved_at_unix: 1760000001,
+            },
+          },
+        }),
+      );
+      assert.deepEqual(
+        readLocalCredentialsFallback(undefined, { HOME: homeDir }, homeDir),
+        { apiKey: "ring0_prod_profile_key", apiUrl: "https://api.ring0.run" },
+      );
+      assert.deepEqual(
+        readLocalCredentialsFallback("http://127.0.0.1:8080/", { HOME: homeDir }, homeDir),
+        { apiKey: "ring0_local_profile_key", apiUrl: "http://127.0.0.1:8080" },
+      );
+      // Unmatched explicit apiUrl must not leak a different profile's API key
+      assert.deepEqual(
+        readLocalCredentialsFallback("https://other.example.com", { HOME: homeDir }, homeDir),
+        {},
+      );
+
+      // 3. $XDG_CONFIG_HOME/ring0/credentials.json takes precedence over ~/.config/ring0 (sole profile)
+      fs.writeFileSync(
+        path.join(xdgDir, "ring0", "credentials.json"),
+        JSON.stringify({
+          version: 1,
+          profiles: {
+            "https://staging.ring0.test/": {
+              api_key: "ring0_xdg_sole_key",
+              auth_method: "browser_login",
+            },
+          },
+        }),
+      );
+      assert.deepEqual(
+        readLocalCredentialsFallback(undefined, { HOME: homeDir, XDG_CONFIG_HOME: xdgDir }, homeDir),
+        { apiKey: "ring0_xdg_sole_key", apiUrl: "https://staging.ring0.test" },
+      );
+
+      // 4. $RING0_CONFIG_DIR/credentials.json wins over XDG_CONFIG_HOME and works end-to-end with Ring0McpServer
+      fs.writeFileSync(
+        path.join(customConfigDir, "credentials.json"),
+        JSON.stringify({
+          version: 1,
+          profiles: {
+            [mock.baseUrl]: {
+              api_key: VALID_KEY,
+              auth_method: "browser_login",
+              key_id: "key-live",
+              saved_at_unix: 1760000002,
+            },
+          },
+        }),
+      );
+      assert.deepEqual(
+        readLocalCredentialsFallback(
+          `${mock.baseUrl}/`,
+          { HOME: homeDir, XDG_CONFIG_HOME: xdgDir, RING0_CONFIG_DIR: customConfigDir },
+          homeDir,
+        ),
+        { apiKey: VALID_KEY, apiUrl: mock.baseUrl },
+      );
+
+      const savedConfigDir = process.env.RING0_CONFIG_DIR;
+      const savedApiKey = process.env.RING0_API_KEY;
+      const savedApiUrl = process.env.RING0_API_URL;
+      try {
+        process.env.RING0_CONFIG_DIR = customConfigDir;
+        delete process.env.RING0_API_KEY;
+        delete process.env.RING0_API_URL;
+        const fallbackServer = new Ring0McpServer({});
+        assert.equal(fallbackServer.client.apiKey, VALID_KEY);
+        assert.equal(fallbackServer.client.apiUrl, mock.baseUrl);
+        const balResp = await fallbackServer.handleMessage({
+          jsonrpc: "2.0",
+          id: 901,
+          method: "tools/call",
+          params: { name: "ring0_get_balance", arguments: {} },
+        });
+        assert.ok(balResp && balResp.result);
+        const result = balResp.result as { isError: boolean; content: Array<{ text: string }> };
+        assert.equal(result.isError, false);
+        assert.equal(JSON.parse(result.content[0].text).plan_tier, "pro");
+      } finally {
+        if (savedConfigDir === undefined) delete process.env.RING0_CONFIG_DIR;
+        else process.env.RING0_CONFIG_DIR = savedConfigDir;
+        if (savedApiKey === undefined) delete process.env.RING0_API_KEY;
+        else process.env.RING0_API_KEY = savedApiKey;
+        if (savedApiUrl === undefined) delete process.env.RING0_API_URL;
+        else process.env.RING0_API_URL = savedApiUrl;
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
