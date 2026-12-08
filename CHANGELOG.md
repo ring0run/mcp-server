@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 (2026-12-08)
+
+
+### Features
+
+* **mcp,oauth,parity:** host OAuth 2.1 + Bearer MCP server at /mcp and enforce 100% 125-tool parity across API, OpenAPI, SDKs, local MCP, and docs (0eb4850)
+
+
+### Bug Fixes
+
+* **ci,mcp,parity:** resolve Rust 1.100 clippy, OSS denylist, 125-tool contract suite, and release-please manifest (2bfd3d7)
+
 ## 0.3.0 (2026-12-06)
 
 
