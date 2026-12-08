@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.0 (2026-12-08)
+
+
+### Features
+
+* **api,contracts:** implement Wave 1+2 endpoints, Postgres persistence, watchdogs, OpenAPI, and 139 MCP tools (a93fe35)
+* **cli,sdks,web,docs:** complete Wave 1+2 client parity across CLI, SDKs, 139-tool MCP, Console, docs, and skills (a72d42f)
+* **overflow,blog,security:** add overflow cost guardrails, plan-aware auto-hibernate, blog, and DeepSec 28-finding hardening (6cc82d1)
+
+
+### Bug Fixes
+
+* **security:** patch DeepSec Fable 5.2 findings across egress, node, api, cli, mcp-server, and console (cd34e80)
+
 ## 0.4.0 (2026-12-08)
 
 

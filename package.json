@@ -1,6 +1,6 @@
 {
   "name": "@ring0/mcp-server",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for ring0.run microVMs.",
   "homepage": "https://ring0.run",
   "repository": {

@@ -12,7 +12,7 @@ import { Ring0Client, Ring0Error } from "@ring0/sdk";
 
 export const SERVER_INFO = {
   name: "ring0-mcp-server",
-  version: "0.4.0", // x-release-please-version
+  version: "0.5.0", // x-release-please-version
 } as const;
 
 /**
