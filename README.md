@@ -1,6 +1,6 @@
 # `@ring0/mcp-server`
 
-Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **139 tools** at 100% parity with the Control Plane REST API and official SDKs.
+Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **157 tools** at 100% parity with the Control Plane REST API and official SDKs.
 
 ## Option 1: Hosted MCP Server with Browser OAuth 2.1 (Recommended)
 
@@ -42,25 +42,27 @@ Optionally narrow the exposed toolset list with `--toolsets` or `RING0_MCP_TOOLS
 RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files,runs,network
 ```
 
-## Full API Parity (139 Tools Across 16 Toolsets)
+## Full API Parity (157 Tools Across 18 Toolsets)
 
-Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 139-tool catalog:
+Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 157-tool catalog:
 
 | Toolset | Tools | Capabilities |
 | :--- | :---: | :--- |
 | `sandboxes` | 20 | Create, list, inspect, update, destroy, hibernate, wake, stop, live fork, recover, metrics, preview tokens, sync exec, schedules, and semantic checkpoints/rewind |
 | `files` | 2 | Read and write UTF-8 or base64 files directly over the out-of-band control channel |
 | `runs` | 6 | Disconnect-safe durable runs (`start`, `list`, `get`, cursor-resumable `read_run_output`, `cancel`) and multi-turn `prompt_sandbox` |
-| `network` | 19 | Safe YOLO egress policies, auto-tightening observations/lock/allow/relearn, doom-loop guardrails, VCR cassettes/flush, human approvals, and private L3 VLANs |
+| `network` | 22 | Safe YOLO egress policies, auto-tightening observations/lock/allow/relearn, doom-loop guardrails, VCR cassettes/flush, human approvals, private L3 VLANs, and host-side VLAN Tailscale peering |
 | `desktop` | 9 | Virtual desktop lifecycle, 1080p PNG/WebP screenshots, mouse/keyboard input, MP4 recording, and managed Chromium browser |
-| `storage` | 8 | Disk snapshots and host-side copy-on-write base volumes with immutable revisions |
+| `storage` | 9 | Disk snapshots and host-side copy-on-write base volumes with immutable revisions and tainted egress DLP settings |
 | `stacks` | 7 | Multi-service KVM stacks sharing an isolated private VLAN with joint hibernate, wake, and fork |
 | `races` | 6 | Speculative N-way live-fork branching with workspace diff inspection, winner promotion, and automatic loser reaping |
 | `receipts` | 10 | Signed Ed25519 DSSE execution receipts, offline verification, JWKS discovery, and live crash debug artifacts/debug-fork |
-| `config` | 5 | Reusable sandbox environment templates |
+| `templates` | 6 | Custom sandbox templates, official catalog inspection, versioned builds, and per-org warm pool sizing |
+| `evals` | 4 | Batch eval and benchmark runs with bounded concurrency, VCR replay, LLM spend caps, and crash freezing |
+| `config` | 5 | Reusable sandbox environment profiles |
 | `secrets` | 5 | Encrypted org secrets vault (write/rotate/delete/metadata; plaintext never returned) |
 | `access` | 11 | SSH keys, scoped and auto-scoping API keys, and connected OAuth MCP app grants |
-| `automation` | 5 | HMAC-signed lifecycle webhooks with secret rotation and test delivery |
+| `automation` | 9 | HMAC-signed lifecycle webhooks and one-tap Slack interactive approvals |
 | `orgs` | 5 | Multi-organization workspaces and active org switching |
 | `ci` | 11 | Ephemeral bare-metal GitHub Actions runners, jobs, and GitHub App installation linking |
 | `account` | 10 | Health, caller identity, console overview, billing balance, plans, checkout/portal links, nodes, audit logs, and WebSocket tickets |

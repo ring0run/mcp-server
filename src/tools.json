@@ -4,7 +4,7 @@
     {
       "name": "ring0_create_sandbox",
       "toolset": "sandboxes",
-      "description": "Create a new ring0.run Ubuntu microVM sandbox with optional size tier, environment, VLAN, volumes, opt-in /dev/kvm, env vars, and Safe YOLO network policy.",
+      "description": "Create a new ring0.run Ubuntu microVM sandbox with optional size tier, template, environment, VLAN, volumes, opt-in /dev/kvm, env vars, LLM spend cap, and Safe YOLO network policy.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -47,6 +47,10 @@
           "from_snapshot": {
             "type": "string",
             "description": "Optional source snapshot ID to clone disk from."
+          },
+          "template": {
+            "type": "string",
+            "description": "Optional custom template reference (slug, slug@vN, or template ID) or curated official template slug (mutually exclusive with from_snapshot)."
           },
           "environment": {
             "type": "string",
@@ -105,6 +109,10 @@
           "network_policy": {
             "type": "object",
             "description": "Host-enforced Safe YOLO egress/ingress policy (outbound, allow_domains, credentials, budgets, approvals, wire rules)."
+          },
+          "max_llm_spend_usd": {
+            "type": "number",
+            "description": "Optional host-enforced USD spend cap across LLM API traffic for this sandbox."
           },
           "vlan": {
             "type": "string",
@@ -2094,7 +2102,7 @@
     {
       "name": "ring0_create_volume",
       "toolset": "storage",
-      "description": "Create a new Copy-on-Write (CoW) volume for fast dataset or dependency mounting across sandboxes.",
+      "description": "Create a new Copy-on-Write (CoW) volume for fast dataset or dependency mounting across sandboxes, with optional tainted egress DLP protection.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -2124,6 +2132,36 @@
           "region": {
             "type": "string",
             "description": "Optional target region."
+          },
+          "tainted": {
+            "type": "boolean",
+            "description": "Mark the volume as containing sensitive data subject to host-enforced egress DLP (default: false)."
+          },
+          "dlp_action": {
+            "type": "string",
+            "description": "Action when egress DLP detects sensitive data (default: approval_hold).",
+            "enum": [
+              "approval_hold",
+              "block"
+            ]
+          },
+          "dlp_detect_pii": {
+            "type": "boolean",
+            "description": "Enable outbound PII detection when this tainted volume is mounted (default: true)."
+          },
+          "dlp_exempt_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Trusted destination domains exempted from tainted volume content checks."
+          },
+          "dlp_canaries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit canary strings blocked on outbound egress."
           }
         },
         "additionalProperties": false,
@@ -2554,6 +2592,10 @@
             "type": "number",
             "description": "Optional shared USD compute cost ceiling across all branches."
           },
+          "max_llm_spend_usd": {
+            "type": "number",
+            "description": "Optional shared USD LLM spend cap enforced across all race branches."
+          },
           "budgets": {
             "type": "array",
             "items": {
@@ -2736,7 +2778,7 @@
     {
       "name": "ring0_cancel_race",
       "toolset": "races",
-      "description": "Cancel an active race and optionally destroy all branch sandboxes.",
+      "description": "Cancel a running race (reaping branches unless keep_branches is true, and optionally purging the record) or permanently delete an already finished race record.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -2750,7 +2792,8 @@
           "race_id": "race_id"
         },
         "queryParams": {
-          "keep_branches": "keep_branches"
+          "keep_branches": "keep_branches",
+          "purge": "purge"
         },
         "headerParams": {},
         "bodyFields": {},
@@ -2766,6 +2809,10 @@
           "keep_branches": {
             "type": "boolean",
             "description": "Keep branch sandboxes instead of destroying them (default: false)."
+          },
+          "purge": {
+            "type": "boolean",
+            "description": "Also delete the race record immediately after cancelling a running race (default: false)."
           }
         },
         "additionalProperties": false,
@@ -5809,6 +5856,805 @@
         "required": [
           "sandbox_id"
         ]
+      }
+    },
+    {
+      "name": "ring0_update_volume",
+      "toolset": "storage",
+      "description": "Update a CoW base volume's tainted flag and host-enforced egress DLP settings, optionally reindexing DLP signatures from its latest revision.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "PATCH",
+        "path": "/volumes/{id}",
+        "pathParams": {
+          "id": "volume_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "volume_id": {
+            "type": "string",
+            "description": "Volume ID or slug to update."
+          },
+          "tainted": {
+            "type": "boolean",
+            "description": "Mark or unmark the volume as containing sensitive data (untainting requires approval authority)."
+          },
+          "dlp_action": {
+            "type": "string",
+            "description": "Action when egress DLP detects sensitive data.",
+            "enum": [
+              "approval_hold",
+              "block"
+            ]
+          },
+          "dlp_detect_pii": {
+            "type": "boolean",
+            "description": "Enable or disable outbound PII detection for this volume."
+          },
+          "dlp_exempt_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Trusted destination domains exempted from tainted volume content checks."
+          },
+          "dlp_canaries": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit canary strings blocked on outbound egress."
+          },
+          "reindex": {
+            "type": "boolean",
+            "description": "Refresh DLP content indexing from the volume's latest revision (default: false)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "volume_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_get_vlan_tailscale",
+      "toolset": "network",
+      "description": "Inspect host-side Tailscale peering configuration and live connection status for a private VLAN.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/vlans/{id}/tailscale",
+        "pathParams": {
+          "id": "vlan_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vlan_id": {
+            "type": "string",
+            "description": "Private VLAN ID or slug."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "vlan_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_configure_vlan_tailscale",
+      "toolset": "network",
+      "description": "Configure or update host-side Tailscale subnet peering for a private VLAN with explicit allowed tailnet CIDRs.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "http": {
+        "method": "PUT",
+        "path": "/vlans/{id}/tailscale",
+        "pathParams": {
+          "id": "vlan_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vlan_id": {
+            "type": "string",
+            "description": "Private VLAN ID or slug."
+          },
+          "auth_key": {
+            "type": "string",
+            "description": "Tailscale auth key (required on initial setup; omit on updates to reuse stored key)."
+          },
+          "hostname": {
+            "type": "string",
+            "description": "Optional Tailscale node hostname (1-63 lowercase DNS label chars; defaults to ring0-<vlan_slug>)."
+          },
+          "advertise_vlan_routes": {
+            "type": "boolean",
+            "description": "Advertise the VLAN subnet to your tailnet (default: true)."
+          },
+          "accept_tailnet_routes": {
+            "type": "boolean",
+            "description": "Accept advertised subnet routes from your tailnet (default: true)."
+          },
+          "allowed_tailnet_cidrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit IPv4 tailnet CIDRs reachable from sandboxes attached to this VLAN."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "vlan_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_disconnect_vlan_tailscale",
+      "toolset": "network",
+      "description": "Disconnect host-side Tailscale peering from a private VLAN and clear its stored configuration.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/vlans/{id}/tailscale",
+        "pathParams": {
+          "id": "vlan_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vlan_id": {
+            "type": "string",
+            "description": "Private VLAN ID or slug."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "vlan_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_list_templates",
+      "toolset": "templates",
+      "description": "List custom organization sandbox templates and curated official Ring0 templates.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/templates",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_create_template",
+      "toolset": "templates",
+      "description": "Create a custom sandbox template from an official base image, optional Dockerfile subset, and setup script, with optional warm pool sizing and automatic version v1 build.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/templates",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Human-readable template name (1-64 characters)."
+          },
+          "slug": {
+            "type": "string",
+            "description": "Optional URL-safe slug (auto-generated from name when omitted)."
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional human-readable template description."
+          },
+          "base_image": {
+            "type": "string",
+            "description": "Official base template slug (default: ubuntu-24.04)."
+          },
+          "dockerfile": {
+            "type": "string",
+            "description": "Optional Dockerfile using FROM, ENV, WORKDIR, and RUN instructions."
+          },
+          "setup_script": {
+            "type": "string",
+            "description": "Optional bash setup script executed during template image build."
+          },
+          "env_vars": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Default environment variables baked into sandboxes created from this template."
+          },
+          "warm_pool_size": {
+            "type": "integer",
+            "description": "Target number of pre-warmed microVMs to keep ready for instant boot (subject to plan limit; default: 0)."
+          },
+          "warm_pool_tier": {
+            "type": "string",
+            "description": "Sandbox size tier for warm pool VMs (default: micro).",
+            "enum": [
+              "micro",
+              "small",
+              "default"
+            ]
+          },
+          "build": {
+            "type": "boolean",
+            "description": "Trigger version v1 build immediately upon creation (default: true)."
+          },
+          "build_async": {
+            "type": "boolean",
+            "description": "When build is true, run the build asynchronously and return 202 Accepted (default: false)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ]
+      }
+    },
+    {
+      "name": "ring0_get_template",
+      "toolset": "templates",
+      "description": "Inspect a custom organization template or curated official Ring0 template by ID or slug.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/templates/{id}",
+        "pathParams": {
+          "id": "template_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "template_id": {
+            "type": "string",
+            "description": "Template ID or slug."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "template_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_update_template",
+      "toolset": "templates",
+      "description": "Update a custom template's description, Dockerfile, setup script, environment variables, or per-org warm pool sizing.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "PATCH",
+        "path": "/templates/{id}",
+        "pathParams": {
+          "id": "template_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "template_id": {
+            "type": "string",
+            "description": "Custom template ID or slug."
+          },
+          "description": {
+            "type": "string",
+            "description": "Updated template description."
+          },
+          "dockerfile": {
+            "type": "string",
+            "description": "Updated Dockerfile using FROM, ENV, WORKDIR, and RUN instructions."
+          },
+          "setup_script": {
+            "type": "string",
+            "description": "Updated bash setup script."
+          },
+          "env_vars": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Replacement map of default environment variables."
+          },
+          "warm_pool_size": {
+            "type": "integer",
+            "description": "Updated warm pool target VM count (subject to plan limit)."
+          },
+          "warm_pool_tier": {
+            "type": "string",
+            "description": "Updated warm pool VM size tier.",
+            "enum": [
+              "micro",
+              "small",
+              "default"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "template_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_delete_template",
+      "toolset": "templates",
+      "description": "Delete a custom organization template, release its warm pool VMs, and remove its version snapshots.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/templates/{id}",
+        "pathParams": {
+          "id": "template_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "template_id": {
+            "type": "string",
+            "description": "Custom template ID or slug to delete."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "template_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_build_template",
+      "toolset": "templates",
+      "description": "Build a new immutable version of a custom template synchronously or asynchronously.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/templates/{id}/build",
+        "pathParams": {
+          "id": "template_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "template_id": {
+            "type": "string",
+            "description": "Custom template ID or slug to build."
+          },
+          "build_async": {
+            "type": "boolean",
+            "description": "Run the build asynchronously and return 202 Accepted (default: false)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "template_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_list_evals",
+      "toolset": "evals",
+      "description": "List batch eval runs in the active organization with status and pass-rate summaries.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/evals",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_create_eval",
+      "toolset": "evals",
+      "description": "Start a batch eval run executing tasks across isolated sandboxes with bounded concurrency, optional template/snapshot, CoW volumes, VCR replay, LLM spend caps, and crash freezing.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/evals",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Human-readable eval run name (1-128 characters)."
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "List of 1-100 eval task objects ({command, id?, name?, grade_command?, env?, timeout_secs?})."
+          },
+          "max_concurrency": {
+            "type": "integer",
+            "description": "Maximum concurrent task sandboxes (1-16; default: 4)."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "description": "Default per-task timeout in seconds (10-3600; default: 300)."
+          },
+          "template": {
+            "type": "string",
+            "description": "Optional custom or official template reference (mutually exclusive with from_snapshot)."
+          },
+          "from_snapshot": {
+            "type": "string",
+            "description": "Optional snapshot ID to boot each task sandbox from (mutually exclusive with template)."
+          },
+          "size": {
+            "type": "string",
+            "description": "Compute size tier for task sandboxes.",
+            "enum": [
+              "micro",
+              "small",
+              "default",
+              "large",
+              "xlarge"
+            ]
+          },
+          "region": {
+            "type": "string",
+            "description": "Optional target region."
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Optional CoW base volume mounts ({volume, mount_path, revision?, read_only?})."
+          },
+          "cassette_id": {
+            "type": "string",
+            "description": "Optional Host-Gateway VCR cassette ID replayed for every task."
+          },
+          "vcr_on_miss": {
+            "type": "string",
+            "description": "Behavior when VCR replay misses (default: fail).",
+            "enum": [
+              "fail",
+              "passthrough",
+              "record"
+            ]
+          },
+          "network_policy": {
+            "type": "object",
+            "description": "Optional Safe YOLO network policy applied to task sandboxes."
+          },
+          "max_llm_spend_usd": {
+            "type": "number",
+            "description": "Optional host-enforced USD LLM spend cap per task sandbox."
+          },
+          "freeze_on_failure": {
+            "type": "boolean",
+            "description": "Freeze a live debug artifact whenever a task fails or times out (default: false)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "tasks"
+        ]
+      }
+    },
+    {
+      "name": "ring0_get_eval",
+      "toolset": "evals",
+      "description": "Inspect a batch eval run by ID including per-task status, outputs, receipts, costs, and pass-rate summary.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/evals/{eval_id}",
+        "pathParams": {
+          "eval_id": "eval_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "eval_id": {
+            "type": "string",
+            "description": "Target eval run ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "eval_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_delete_eval",
+      "toolset": "evals",
+      "description": "Cancel an in-progress batch eval run and delete its record.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/evals/{eval_id}",
+        "pathParams": {
+          "eval_id": "eval_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "eval_id": {
+            "type": "string",
+            "description": "Target eval run ID to cancel and delete."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "eval_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_get_slack_approvals",
+      "toolset": "automation",
+      "description": "Inspect the organization's Slack interactive approvals integration status, redacted credential previews, and interactivity callback URL.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/integrations/slack-approvals",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_configure_slack_approvals",
+      "toolset": "automation",
+      "description": "Configure or update one-tap Slack interactive approvals for Safe YOLO approval holds (requires approval authority).",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "PUT",
+        "path": "/integrations/slack-approvals",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Enable or disable Slack interactive approval notifications."
+          },
+          "channel_id": {
+            "type": "string",
+            "description": "Target Slack channel ID (required when enabled)."
+          },
+          "workspace_name": {
+            "type": "string",
+            "description": "Optional Slack workspace display label."
+          },
+          "bot_token": {
+            "type": "string",
+            "description": "Slack Bot User OAuth token (stored encrypted; omit on updates to keep existing token)."
+          },
+          "signing_secret": {
+            "type": "string",
+            "description": "Slack App Signing Secret used to verify incoming interactivity callbacks (stored encrypted; omit on updates to keep existing secret)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_delete_slack_approvals",
+      "toolset": "automation",
+      "description": "Remove the organization's Slack interactive approvals integration and stored credentials.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/integrations/slack-approvals",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_test_slack_approvals",
+      "toolset": "automation",
+      "description": "Send a test interactive approval card to the configured Slack channel to verify bot token and channel delivery.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "http": {
+        "method": "POST",
+        "path": "/integrations/slack-approvals/test",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
       }
     }
   ]

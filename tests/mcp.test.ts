@@ -9,8 +9,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   IMPLEMENTED_HTTP_SPEC_KEYS,
+  RESTRICTED_OPERATOR_TOOLS,
   Ring0McpServer,
   readLocalCredentialsFallback,
+  validatePathSegment,
 } from "../src/server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -373,6 +375,114 @@ function startMockApi(): Promise<MockApi> {
         return;
       }
 
+      // Wave 3 mock endpoints
+      if (method === "GET" && pathname === "/api/v1/evals") {
+        send(200, { evals: [{ id: "eval-mcp-1", name: "bench", status: "completed" }] });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/evals") {
+        send(201, { eval: { id: "eval-mcp-1", name: body.name, status: "running", task_count: body.tasks?.length ?? 0 } });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/evals/eval-mcp-1") {
+        send(200, { eval: { id: "eval-mcp-1", name: "bench", status: "completed" } });
+        return;
+      }
+      if (method === "DELETE" && pathname === "/api/v1/evals/eval-mcp-1") {
+        send(200, { deleted: true, eval_id: "eval-mcp-1" });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/integrations/slack-approvals") {
+        send(200, {
+          integration: { configured: true, enabled: true, channel_id: "C123" },
+          interact_url: "https://api.ring0.run/api/v1/integrations/slack-approvals/interact",
+        });
+        return;
+      }
+      if (method === "PUT" && pathname === "/api/v1/integrations/slack-approvals") {
+        send(200, {
+          integration: { configured: true, enabled: Boolean(body.enabled), channel_id: body.channel_id ?? "" },
+          interact_url: "https://api.ring0.run/api/v1/integrations/slack-approvals/interact",
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/integrations/slack-approvals/test") {
+        send(200, { ok: true, channel_id: "C123" });
+        return;
+      }
+      if (method === "DELETE" && pathname === "/api/v1/integrations/slack-approvals") {
+        send(200, { deleted: true });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/templates") {
+        send(200, { templates: [{ id: "tpl-mcp-1", slug: "py-agent" }], official_templates: [{ slug: "ubuntu-24.04" }] });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/templates") {
+        send(201, { template: { id: "tpl-mcp-1", slug: body.slug ?? "py-agent", name: body.name, build_status: "ready" } });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/templates/tpl-mcp-1") {
+        send(200, { template: { id: "tpl-mcp-1", slug: "py-agent" }, official: false });
+        return;
+      }
+      if (method === "PATCH" && pathname === "/api/v1/templates/tpl-mcp-1") {
+        send(200, { template: { id: "tpl-mcp-1", slug: "py-agent", warm_pool_size: body.warm_pool_size ?? 1 } });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/templates/tpl-mcp-1/build") {
+        send(200, { template: { id: "tpl-mcp-1", latest_version: 2, build_status: "ready" } });
+        return;
+      }
+      if (method === "DELETE" && pathname === "/api/v1/templates/tpl-mcp-1") {
+        send(200, { deleted: true, template_id: "tpl-mcp-1", slug: "py-agent" });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/vlans/vlan-mcp-1/tailscale") {
+        send(200, { vlan_id: "vlan-mcp-1", configured: true, status: { state: "connected" } });
+        return;
+      }
+      if (method === "PUT" && pathname === "/api/v1/vlans/vlan-mcp-1/tailscale") {
+        send(200, {
+          vlan_id: "vlan-mcp-1",
+          configured: true,
+          config: { hostname: body.hostname ?? "ring0-vlan", allowed_tailnet_cidrs: body.allowed_tailnet_cidrs ?? [] },
+          status: { state: "connected" },
+        });
+        return;
+      }
+      if (method === "DELETE" && pathname === "/api/v1/vlans/vlan-mcp-1/tailscale") {
+        send(200, { disconnected: true, vlan_id: "vlan-mcp-1" });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/volumes") {
+        send(201, {
+          id: "vol-mcp-1",
+          name: body.name,
+          tainted: Boolean(body.tainted),
+          dlp_action: body.dlp_action ?? "approval_hold",
+        });
+        return;
+      }
+      if (method === "PATCH" && pathname === "/api/v1/volumes/vol-mcp-1") {
+        send(200, {
+          id: "vol-mcp-1",
+          tainted: body.tainted ?? true,
+          dlp_action: body.dlp_action ?? "block",
+          reindex_requested: Boolean(body.reindex),
+        });
+        return;
+      }
+      if (method === "DELETE" && pathname === "/api/v1/races/race-mcp-1") {
+        const parsedUrl = new URL(reqUrl, "http://127.0.0.1");
+        send(200, {
+          race_id: "race-mcp-1",
+          deleted: parsedUrl.searchParams.get("purge") === "true",
+          purged: parsedUrl.searchParams.get("purge") === "true",
+        });
+        return;
+      }
+
       send(404, { error: "not_found", message: `unhandled ${method} ${pathname}` });
     });
   });
@@ -464,7 +574,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 139 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 157 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -485,7 +595,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 139, `expected 139 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 157, `expected 157 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [
@@ -527,6 +637,24 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_get_cassette",
       "ring0_delete_cassette",
       "ring0_flush_vcr",
+      "ring0_list_evals",
+      "ring0_create_eval",
+      "ring0_get_eval",
+      "ring0_delete_eval",
+      "ring0_get_slack_approvals",
+      "ring0_configure_slack_approvals",
+      "ring0_delete_slack_approvals",
+      "ring0_test_slack_approvals",
+      "ring0_list_templates",
+      "ring0_create_template",
+      "ring0_get_template",
+      "ring0_update_template",
+      "ring0_delete_template",
+      "ring0_build_template",
+      "ring0_get_vlan_tailscale",
+      "ring0_configure_vlan_tailscale",
+      "ring0_disconnect_vlan_tailscale",
+      "ring0_update_volume",
     ]) {
       assert.ok(toolNames.has(legacy), `missing expected tool '${legacy}'`);
     }
@@ -545,6 +673,8 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     const createTool = listedTools.find((t) => t.name === "ring0_create_sandbox");
     assert.ok(createTool);
     assert.equal("region" in createTool.inputSchema.properties, false);
+    assert.equal("template" in createTool.inputSchema.properties, true);
+    assert.equal("max_llm_spend_usd" in createTool.inputSchema.properties, true);
     assert.equal("rewind_buffer_size" in createTool.inputSchema.properties, true);
     assert.equal("auto_checkpoint_on_exec" in createTool.inputSchema.properties, true);
 
@@ -555,6 +685,17 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     const raceTool = listedTools.find((t) => t.name === "ring0_start_race");
     assert.ok(raceTool);
     assert.equal("from_checkpoint_id" in raceTool.inputSchema.properties, true);
+    assert.equal("max_llm_spend_usd" in raceTool.inputSchema.properties, true);
+
+    const cancelRaceTool = listedTools.find((t) => t.name === "ring0_cancel_race");
+    assert.ok(cancelRaceTool);
+    assert.equal("purge" in cancelRaceTool.inputSchema.properties, true);
+
+    const createVolTool = listedTools.find((t) => t.name === "ring0_create_volume");
+    assert.ok(createVolTool);
+    for (const k of ["tainted", "dlp_action", "dlp_detect_pii", "dlp_exempt_domains", "dlp_canaries"]) {
+      assert.equal(k in createVolTool.inputSchema.properties, true, `missing ${k} on ring0_create_volume`);
+    }
 
     const startRunTool = listedTools.find((t) => t.name === "ring0_start_run");
     assert.ok(startRunTool);
@@ -735,6 +876,101 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
 
     const unknownResp = await mcp.sendRequest(14, "unknown/method", {});
     assert.equal(unknownResp.error.code, -32601);
+  });
+
+  it("executes all 18 Wave 3 MCP tools and enhanced race/volume params end-to-end", async () => {
+    const callOk = async (id: number, name: string, args: Record<string, unknown>) => {
+      const resp = await mcp.sendRequest(id, "tools/call", { name, arguments: args });
+      assert.equal(resp.result.isError, false, `${name} failed: ${JSON.stringify(resp.result)}`);
+      return JSON.parse(resp.result.content[0].text as string);
+    };
+
+    // Batch Evals (4)
+    const createdEval = await callOk(301, "ring0_create_eval", {
+      name: "bench",
+      tasks: [{ command: "pytest -q" }],
+      max_concurrency: 2,
+      max_llm_spend_usd: 1.5,
+      freeze_on_failure: true,
+    });
+    assert.equal(createdEval.eval.id, "eval-mcp-1");
+    assert.equal((await callOk(302, "ring0_list_evals", {})).evals.length, 1);
+    assert.equal((await callOk(303, "ring0_get_eval", { eval_id: "eval-mcp-1" })).eval.status, "completed");
+    assert.equal((await callOk(304, "ring0_delete_eval", { eval_id: "eval-mcp-1" })).deleted, true);
+
+    // Slack Approvals (4)
+    const slackCfg = await callOk(305, "ring0_configure_slack_approvals", {
+      enabled: true,
+      channel_id: "C123",
+      workspace_name: "Ops",
+      bot_token: "xoxb-example-token-1234",
+      signing_secret: "secret-key-example-1234",
+    });
+    assert.equal(slackCfg.integration.enabled, true);
+    assert.equal((await callOk(306, "ring0_get_slack_approvals", {})).integration.channel_id, "C123");
+    assert.equal((await callOk(307, "ring0_test_slack_approvals", {})).ok, true);
+    assert.equal((await callOk(308, "ring0_delete_slack_approvals", {})).deleted, true);
+
+    // Custom Templates (6)
+    const tplCreated = await callOk(309, "ring0_create_template", {
+      name: "Py Agent",
+      dockerfile: "FROM ubuntu-24.04\nRUN echo ok",
+      warm_pool_size: 1,
+      warm_pool_tier: "micro",
+    });
+    assert.equal(tplCreated.template.id, "tpl-mcp-1");
+    assert.equal((await callOk(310, "ring0_list_templates", {})).templates.length, 1);
+    assert.equal((await callOk(311, "ring0_get_template", { template_id: "tpl-mcp-1" })).official, false);
+    assert.equal(
+      (await callOk(312, "ring0_update_template", { template_id: "tpl-mcp-1", warm_pool_size: 2 })).template
+        .warm_pool_size,
+      2,
+    );
+    assert.equal(
+      (await callOk(313, "ring0_build_template", { template_id: "tpl-mcp-1", build_async: false })).template
+        .latest_version,
+      2,
+    );
+    assert.equal((await callOk(314, "ring0_delete_template", { template_id: "tpl-mcp-1" })).deleted, true);
+
+    // VLAN Tailscale (3)
+    const tsCfg = await callOk(315, "ring0_configure_vlan_tailscale", {
+      vlan_id: "vlan-mcp-1",
+      auth_key: "tskey-auth-12345678",
+      hostname: "ring0-prod",
+      allowed_tailnet_cidrs: ["100.64.0.0/10"],
+    });
+    assert.equal(tsCfg.config.hostname, "ring0-prod");
+    assert.equal((await callOk(316, "ring0_get_vlan_tailscale", { vlan_id: "vlan-mcp-1" })).configured, true);
+    assert.equal(
+      (await callOk(317, "ring0_disconnect_vlan_tailscale", { vlan_id: "vlan-mcp-1" })).disconnected,
+      true,
+    );
+
+    // Tainted Volumes + PATCH /volumes/{id} + purge race
+    const taintedVol = await callOk(318, "ring0_create_volume", {
+      name: "sensitive-data",
+      size_gib: 10,
+      tainted: true,
+      dlp_action: "block",
+      dlp_detect_pii: true,
+      dlp_exempt_domains: ["api.internal.example"],
+      dlp_canaries: ["CANARY-123456"],
+    });
+    assert.equal(taintedVol.tainted, true);
+    const updatedVol = await callOk(319, "ring0_update_volume", {
+      volume_id: "vol-mcp-1",
+      dlp_action: "approval_hold",
+      reindex: true,
+    });
+    assert.equal(updatedVol.dlp_action, "approval_hold");
+    assert.equal(updatedVol.reindex_requested, true);
+
+    const purgedRace = await callOk(320, "ring0_cancel_race", {
+      race_id: "race-mcp-1",
+      purge: true,
+    });
+    assert.equal(purgedRace.purged, true);
   });
 
   it("unwraps bodyRootArg for ring0_update_network_policy and validates all tools.json http spec keys", async () => {
@@ -931,6 +1167,199 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
         else process.env.RING0_API_URL = savedApiUrl;
       }
     } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("normalizes empty env vars, binds fallback credentials strictly to their origin, rejects path traversal, and guards operator tools on fallback credentials", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ring0-mcp-deepsec-"));
+    const savedConfigDir = process.env.RING0_CONFIG_DIR;
+    const savedApiKey = process.env.RING0_API_KEY;
+    const savedApiUrl = process.env.RING0_API_URL;
+    const savedAllowAdmin = process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+    try {
+      const configDir = path.join(tmpRoot, "cfg");
+      const legacyHome = path.join(tmpRoot, "legacy-home");
+      fs.mkdirSync(configDir, { recursive: true });
+      fs.mkdirSync(path.join(legacyHome, ".ring0"), { recursive: true });
+
+      // 1. Legacy credentials file with NO api_url binds strictly to https://api.ring0.run
+      fs.writeFileSync(
+        path.join(legacyHome, ".ring0", "credentials.json"),
+        JSON.stringify({ api_key: "ring0_legacy_prod_only" }),
+      );
+      assert.deepEqual(
+        readLocalCredentialsFallback(undefined, { HOME: legacyHome }, legacyHome),
+        { apiKey: "ring0_legacy_prod_only", apiUrl: "https://api.ring0.run" },
+      );
+      assert.deepEqual(
+        readLocalCredentialsFallback("https://api.ring0.run/", { HOME: legacyHome }, legacyHome),
+        { apiKey: "ring0_legacy_prod_only", apiUrl: "https://api.ring0.run" },
+      );
+      assert.deepEqual(
+        readLocalCredentialsFallback("https://evil.example.com", { HOME: legacyHome }, legacyHome),
+        {},
+      );
+
+      // 2. Empty/whitespace RING0_API_KEY and RING0_API_URL normalize to undefined and bind cleanly to the profile origin
+      fs.writeFileSync(
+        path.join(configDir, "credentials.json"),
+        JSON.stringify({
+          version: 1,
+          profiles: {
+            [mock.baseUrl]: {
+              api_key: VALID_KEY,
+              auth_method: "browser_login",
+            },
+          },
+        }),
+      );
+      process.env.RING0_CONFIG_DIR = configDir;
+      process.env.RING0_API_KEY = "   ";
+      process.env.RING0_API_URL = "";
+      delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+
+      const emptyEnvServer = new Ring0McpServer({ apiKey: "", apiUrl: "  " });
+      assert.equal(emptyEnvServer.usedFallbackCredentials, true);
+      assert.equal(emptyEnvServer.client.apiKey, VALID_KEY);
+      assert.equal(emptyEnvServer.client.apiUrl, mock.baseUrl);
+
+      // Explicit mismatched apiUrl must NOT receive the fallback key for another origin
+      process.env.RING0_API_URL = "https://other.example.com";
+      const mismatchedServer = new Ring0McpServer({});
+      assert.equal(mismatchedServer.usedFallbackCredentials, false);
+      assert.equal(mismatchedServer.client.apiKey, "");
+      assert.equal(mismatchedServer.client.apiUrl, "https://other.example.com");
+
+      // 3. Fallback CLI credentials block RESTRICTED_OPERATOR_TOOLS by default unless allowAdminTools is enabled
+      process.env.RING0_API_URL = "";
+      const guardedServer = new Ring0McpServer({});
+      assert.equal(guardedServer.usedFallbackCredentials, true);
+      assert.equal(guardedServer.allowAdminTools, false);
+
+      const guardedList = await guardedServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: {},
+      });
+      const guardedToolNames = new Set(
+        ((guardedList?.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name),
+      );
+      for (const restricted of RESTRICTED_OPERATOR_TOOLS) {
+        assert.equal(
+          guardedToolNames.has(restricted),
+          false,
+          `fallback server must hide restricted tool ${restricted} from tools/list`,
+        );
+      }
+
+      const createSbxResp = await guardedServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "ring0_create_sandbox", arguments: { name: "guard-test" } },
+      });
+      const createSbxRes = createSbxResp?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(createSbxRes.isError, false);
+      const sbxId = (JSON.parse(createSbxRes.content[0].text) as { id: string }).id;
+
+      for (const [reqId, toolName, toolArgs] of [
+        [
+          3,
+          "ring0_resolve_approval",
+          { sandbox_id: sbxId, approval_id: "appr-7", approved: true },
+        ],
+        [4, "ring0_create_api_key", { name: "escalated-key", scopes: ["*"] }],
+      ] as const) {
+        const blocked = await guardedServer.handleMessage({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name: toolName, arguments: toolArgs },
+        });
+        const res = blocked?.result as { isError: boolean; content: Array<{ text: string }> };
+        assert.equal(res.isError, true, `${toolName} must be blocked on fallback credentials`);
+        const body = JSON.parse(res.content[0].text) as { error: string; message: string };
+        assert.equal(body.error, "operator_tool_restricted");
+        assert.match(body.message, /RING0_API_KEY/);
+        assert.match(body.message, /--allow-admin-tools/);
+      }
+
+      // Explicit allowAdminTools: true restores full catalog and allows ring0_resolve_approval
+      const optedInServer = new Ring0McpServer({ allowAdminTools: true });
+      assert.equal(optedInServer.usedFallbackCredentials, true);
+      assert.equal(optedInServer.allowAdminTools, true);
+      const optedInList = await optedInServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/list",
+        params: {},
+      });
+      const optedInNames = new Set(
+        ((optedInList?.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name),
+      );
+      assert.equal(optedInNames.has("ring0_resolve_approval"), true);
+      assert.equal(optedInNames.has("ring0_create_api_key"), true);
+
+      const allowedResolve = await optedInServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "ring0_resolve_approval",
+          arguments: { sandbox_id: sbxId, approval_id: "appr-7", approved: true },
+        },
+      });
+      const allowedRes = allowedResolve?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(allowedRes.isError, false);
+      assert.equal(JSON.parse(allowedRes.content[0].text).approved, true);
+
+      // Env opt-in RING0_MCP_ALLOW_ADMIN_TOOLS=1 also unlocks operator tools
+      process.env.RING0_MCP_ALLOW_ADMIN_TOOLS = "1";
+      const envOptInServer = new Ring0McpServer({});
+      assert.equal(envOptInServer.allowAdminTools, true);
+      assert.equal(
+        envOptInServer.activeTools.some((t) => t.name === "ring0_resolve_approval"),
+        true,
+      );
+
+      // 4. Reject '.', '..', empty, slash, NUL, and encoded traversal segments in path parameters
+      for (const bad of [
+        "",
+        "  ",
+        ".",
+        "..",
+        " .. ",
+        "../secrets/PROD",
+        "sbx/evil",
+        "sbx\\evil",
+        "sbx\0id",
+        "%2e%2e",
+        "sbx%2fevil",
+      ]) {
+        assert.throws(() => validatePathSegment("sandbox_id", bad));
+        const badCall = await optedInServer.handleMessage({
+          jsonrpc: "2.0",
+          id: 70,
+          method: "tools/call",
+          params: { name: "ring0_get_sandbox", arguments: { sandbox_id: bad } },
+        });
+        const badRes = badCall?.result as { isError: boolean; content: Array<{ text: string }> };
+        assert.equal(badRes.isError, true, `ring0_get_sandbox must reject sandbox_id=${JSON.stringify(bad)}`);
+        const detail = JSON.parse(badRes.content[0].text) as { error: string; message: string };
+        assert.equal(detail.error, "tool_error");
+      }
+      assert.equal(validatePathSegment("template_id", "ubuntu-24.04"), "ubuntu-24.04");
+    } finally {
+      if (savedConfigDir === undefined) delete process.env.RING0_CONFIG_DIR;
+      else process.env.RING0_CONFIG_DIR = savedConfigDir;
+      if (savedApiKey === undefined) delete process.env.RING0_API_KEY;
+      else process.env.RING0_API_KEY = savedApiKey;
+      if (savedApiUrl === undefined) delete process.env.RING0_API_URL;
+      else process.env.RING0_API_URL = savedApiUrl;
+      if (savedAllowAdmin === undefined) delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+      else process.env.RING0_MCP_ALLOW_ADMIN_TOOLS = savedAllowAdmin;
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });

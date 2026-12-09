@@ -1,7 +1,7 @@
 /**
  * @ring0/mcp-server: MCP JSON-RPC 2.0 stdio server for ring0.run (zero third-party dependencies).
  *
- * Drives all 139 tools directly from the canonical `tools.json` manifest so local stdio
+ * Drives all 157 tools directly from the canonical `tools.json` manifest so local stdio
  * and hosted Streamable HTTP (`https://api.ring0.run/mcp`) stay at 100% API parity.
  */
 
@@ -115,7 +115,23 @@ export interface Ring0McpServerOptions {
   edgeUrl?: string;
   apiKey?: string;
   toolsets?: string[];
+  allowAdminTools?: boolean;
 }
+
+/**
+ * High-privilege approval and API key management tools disabled by default when the stdio
+ * MCP server falls back to ambient CLI credentials (`~/.config/ring0/credentials.json`).
+ */
+export const RESTRICTED_OPERATOR_TOOLS: ReadonlySet<string> = new Set([
+  "ring0_resolve_approval",
+  "ring0_create_api_key",
+  "ring0_update_api_key_scopes",
+  "ring0_lock_api_key",
+  "ring0_relearn_api_key",
+  "ring0_revoke_api_key",
+  "ring0_configure_slack_approvals",
+  "ring0_delete_slack_approvals",
+]);
 
 const CATALOG: ToolCatalogFile = JSON.parse(
   fs.readFileSync(new URL("./tools.json", import.meta.url), "utf8"),
@@ -251,9 +267,76 @@ function validateArguments(tool: CatalogToolEntry, args: Record<string, unknown>
 }
 
 const DEFAULT_CREDENTIAL_API_URL = "https://api.ring0.run";
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c|00)/i;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function normalizeOptionalString(value: string | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function isTruthyEnv(value: string | undefined): boolean {
+  if (typeof value !== "string") return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
 
 function normalizeApiUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, "");
+  let clean = raw.trim().replace(/\/+$/, "");
+  if (clean.endsWith("/api/v1")) {
+    clean = clean.slice(0, -"/api/v1".length);
+  }
+  try {
+    const parsed = new URL(clean);
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return clean;
+    }
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return pathname && pathname !== "/" ? `${parsed.origin}${pathname}` : parsed.origin;
+  } catch {
+    return clean;
+  }
+}
+
+/**
+ * Validate a single URL path segment before percent-encoding it into an API request path.
+ * Rejects empty strings, `.`, `..`, path separators, query/fragment delimiters, control
+ * characters (including NUL), and pre-encoded traversal sequences (`%2e`, `%2f`, `%5c`, `%00`).
+ */
+export function validatePathSegment(name: string, value: unknown): string {
+  if (value === undefined || value === null) {
+    throw new Error(`Missing required path parameter '${name}'`);
+  }
+  if (typeof value !== "string" && typeof value !== "number") {
+    throw new Error(`Invalid path parameter '${name}': expected string`);
+  }
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new Error(`Invalid path parameter '${name}': must be a finite number`);
+  }
+  const str = typeof value === "number" ? String(value) : value;
+  const trimmed = str.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`Invalid path parameter '${name}': must not be empty`);
+  }
+  if (str === "." || str === ".." || trimmed === "." || trimmed === "..") {
+    throw new Error(
+      `Invalid path parameter '${name}': path traversal segments '.' and '..' are not allowed`,
+    );
+  }
+  if (
+    str.includes("/") ||
+    str.includes("\\") ||
+    str.includes("?") ||
+    str.includes("#") ||
+    CONTROL_CHAR_RE.test(str) ||
+    ENCODED_TRAVERSAL_RE.test(str)
+  ) {
+    throw new Error(
+      `Invalid path parameter '${name}': contains disallowed path separator, control, or encoded traversal characters`,
+    );
+  }
+  return str;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -290,7 +373,8 @@ export function readLocalCredentialsFallback(
   env: NodeJS.ProcessEnv = process.env,
   homeDir: string = os.homedir(),
 ): { apiKey?: string; apiUrl?: string } {
-  const targetUrl = requestedApiUrl?.trim() ? normalizeApiUrl(requestedApiUrl) : undefined;
+  const cleanedRequested = normalizeOptionalString(requestedApiUrl);
+  const targetUrl = cleanedRequested ? normalizeApiUrl(cleanedRequested) : undefined;
 
   for (const credPath of resolveLocalCredentialsPaths(env, homeDir)) {
     try {
@@ -331,6 +415,7 @@ export function readLocalCredentialsFallback(
       }
 
       // Legacy flat schema: { api_key, api_url? }
+      // Legacy files with no api_url are bound strictly to DEFAULT_CREDENTIAL_API_URL.
       const legacyKey =
         typeof parsed.api_key === "string" && parsed.api_key.trim()
           ? parsed.api_key.trim()
@@ -339,8 +424,8 @@ export function readLocalCredentialsFallback(
       const legacyUrl =
         typeof parsed.api_url === "string" && parsed.api_url.trim()
           ? normalizeApiUrl(parsed.api_url)
-          : undefined;
-      if (targetUrl && legacyUrl && legacyUrl !== targetUrl) {
+          : DEFAULT_CREDENTIAL_API_URL;
+      if (targetUrl && legacyUrl !== targetUrl) {
         continue;
       }
       return { apiKey: legacyKey, apiUrl: legacyUrl };
@@ -413,24 +498,68 @@ function jsonTextResult(payload: unknown): McpCallToolResult {
 export class Ring0McpServer {
   readonly client: Ring0Client;
   readonly activeTools: readonly McpToolDefinition[];
+  readonly usedFallbackCredentials: boolean;
+  readonly allowAdminTools: boolean;
+  private readonly _restrictOperatorTools: boolean;
   private readonly _activeToolEntries: Map<string, CatalogToolEntry>;
   initialized: boolean;
 
   constructor(options: Ring0McpServerOptions = {}) {
+    let usedFallbackCredentials = false;
     if (options.client) {
       this.client = options.client;
     } else {
-      const requestedApiUrl = options.apiUrl ?? process.env.RING0_API_URL;
-      const fallback =
-        !options.apiKey && !process.env.RING0_API_KEY
-          ? readLocalCredentialsFallback(requestedApiUrl)
-          : {};
+      const explicitApiKey =
+        normalizeOptionalString(options.apiKey) ??
+        normalizeOptionalString(process.env.RING0_API_KEY);
+      const explicitApiUrl =
+        normalizeOptionalString(options.apiUrl) ??
+        normalizeOptionalString(process.env.RING0_API_URL);
+      const normalizedRequestedApiUrl = explicitApiUrl
+        ? normalizeApiUrl(explicitApiUrl)
+        : undefined;
+      const edgeUrl =
+        normalizeOptionalString(options.edgeUrl) ??
+        normalizeOptionalString(process.env.RING0_EDGE_URL);
+
+      let resolvedApiUrl: string | undefined;
+      let resolvedApiKey: string | undefined;
+
+      if (explicitApiKey) {
+        resolvedApiKey = explicitApiKey;
+        resolvedApiUrl = normalizedRequestedApiUrl;
+      } else {
+        const fallback = readLocalCredentialsFallback(normalizedRequestedApiUrl);
+        if (fallback.apiKey) {
+          const fallbackUrl = fallback.apiUrl
+            ? normalizeApiUrl(fallback.apiUrl)
+            : DEFAULT_CREDENTIAL_API_URL;
+          if (!normalizedRequestedApiUrl || normalizedRequestedApiUrl === fallbackUrl) {
+            resolvedApiKey = fallback.apiKey;
+            resolvedApiUrl = fallbackUrl;
+            usedFallbackCredentials = true;
+          } else {
+            resolvedApiUrl = normalizedRequestedApiUrl;
+          }
+        } else {
+          resolvedApiUrl = normalizedRequestedApiUrl;
+        }
+      }
+
       this.client = new Ring0Client({
-        apiUrl: requestedApiUrl ?? fallback.apiUrl,
-        edgeUrl: options.edgeUrl ?? process.env.RING0_EDGE_URL,
-        apiKey: options.apiKey ?? process.env.RING0_API_KEY ?? fallback.apiKey,
+        apiUrl: resolvedApiUrl ?? DEFAULT_CREDENTIAL_API_URL,
+        edgeUrl,
+        apiKey: resolvedApiKey ?? "",
       });
     }
+
+    const allowAdminTools =
+      options.allowAdminTools ??
+      (isTruthyEnv(process.env.RING0_MCP_ALLOW_ADMIN_TOOLS) ||
+        process.argv.slice(2).includes("--allow-admin-tools"));
+    this.usedFallbackCredentials = usedFallbackCredentials;
+    this.allowAdminTools = allowAdminTools;
+    this._restrictOperatorTools = usedFallbackCredentials && !allowAdminTools;
 
     const rawToolsets =
       options.toolsets ??
@@ -445,9 +574,12 @@ export class Ring0McpServer {
         ? new Set(rawToolsets.map((s) => s.toLowerCase()))
         : null;
 
-    const entries = filterSet
+    const toolsetEntries = filterSet
       ? ALL_CATALOG_ENTRIES.filter((entry) => filterSet.has(entry.toolset.toLowerCase()))
       : ALL_CATALOG_ENTRIES;
+    const entries = this._restrictOperatorTools
+      ? toolsetEntries.filter((entry) => !RESTRICTED_OPERATOR_TOOLS.has(entry.name))
+      : toolsetEntries;
 
     this._activeToolEntries = new Map(entries.map((entry) => [entry.name, entry]));
     this.activeTools = entries.map(toPublicToolDefinition);
@@ -531,7 +663,13 @@ export class Ring0McpServer {
           !Array.isArray(params.arguments)
             ? (params.arguments as Record<string, unknown>)
             : {};
-        if (typeof toolName !== "string" || !this._activeToolEntries.has(toolName)) {
+        if (
+          this._restrictOperatorTools &&
+          typeof toolName === "string" &&
+          RESTRICTED_OPERATOR_TOOLS.has(toolName)
+        ) {
+          result = this._restrictedOperatorToolError(toolName);
+        } else if (typeof toolName !== "string" || !this._activeToolEntries.has(toolName)) {
           return {
             jsonrpc: "2.0",
             id,
@@ -540,8 +678,9 @@ export class Ring0McpServer {
               message: `Unknown tool: ${String(toolName)}`,
             },
           };
+        } else {
+          result = await this._callTool(toolName, toolArgs);
         }
-        result = await this._callTool(toolName, toolArgs);
       } else {
         return {
           jsonrpc: "2.0",
@@ -584,11 +723,34 @@ export class Ring0McpServer {
     return answered.length > 0 ? answered : null;
   }
 
+  private _restrictedOperatorToolError(name: string): McpCallToolResult {
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              error: "operator_tool_restricted",
+              tool: name,
+              message: `Tool '${name}' is disabled when using ambient CLI credentials (~/.config/ring0/credentials.json). Pass a dedicated scoped RING0_API_KEY (or --api-key), or explicitly opt in with --allow-admin-tools (or RING0_MCP_ALLOW_ADMIN_TOOLS=1 / allowAdminTools: true).`,
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+      isError: true,
+    };
+  }
+
   private async _callTool(
     name: string,
     args: Record<string, unknown>,
   ): Promise<McpCallToolResult> {
     try {
+      if (this._restrictOperatorTools && RESTRICTED_OPERATOR_TOOLS.has(name)) {
+        return this._restrictedOperatorToolError(name);
+      }
       const entry = this._activeToolEntries.get(name) ?? ENTRY_BY_NAME.get(name);
       if (!entry) {
         throw new Error(`Unsupported tool: ${name}`);
@@ -599,11 +761,7 @@ export class Ring0McpServer {
       const pathValues: Record<string, string> = {};
       let resolvedPath = entry.http.path;
       for (const [placeholder, argKey] of Object.entries(entry.http.pathParams)) {
-        const val = args[argKey];
-        if (val === undefined || val === null) {
-          throw new Error(`Missing required path parameter '${argKey}'`);
-        }
-        const strVal = String(val);
+        const strVal = validatePathSegment(argKey, args[argKey]);
         pathValues[argKey] = strVal;
         consumed.add(argKey);
         resolvedPath = resolvedPath.replace(`{${placeholder}}`, encodeURIComponent(strVal));
