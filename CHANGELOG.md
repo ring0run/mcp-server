@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 (2026-12-10)
+
+
+### Features
+
+* live microVM resize, fleet observability APM, ring0.md, Orgo compare, outbound-only tier egress caps, list filters, and 69 DeepSec Fable 5.2 fixes (3a25c12)
+
 ## 0.6.0 (2026-12-09)
 
 
