@@ -28,11 +28,13 @@ interface MockApi {
   server: http.Server;
   baseUrl: string;
   networkPolicyPuts: Array<{ sandboxId: string; body: Record<string, any> }>;
+  listSandboxesQueries: Array<Record<string, string>>;
 }
 
 function startMockApi(): Promise<MockApi> {
   const sandboxes = new Map<string, Record<string, any>>();
   const networkPolicyPuts: Array<{ sandboxId: string; body: Record<string, any> }> = [];
+  const listSandboxesQueries: Array<Record<string, string>> = [];
   let seq = 1;
 
   const server = http.createServer((req, res) => {
@@ -85,6 +87,12 @@ function startMockApi(): Promise<MockApi> {
       }
 
       if (method === "GET" && pathname === "/api/v1/sandboxes") {
+        const parsed = new URL(reqUrl, "http://127.0.0.1");
+        const queryObj: Record<string, string> = {};
+        for (const [k, v] of parsed.searchParams.entries()) {
+          queryObj[k] = v;
+        }
+        listSandboxesQueries.push(queryObj);
         send(200, Array.from(sandboxes.values()));
         return;
       }
@@ -95,6 +103,37 @@ function startMockApi(): Promise<MockApi> {
         const sbx = sandboxes.get(id);
         if (!sbx) {
           send(404, { error: "not_found", message: `sandbox '${id}' not found` });
+          return;
+        }
+
+        if (method === "PATCH" && rest === "resize") {
+          const previousSize = sbx.size;
+          const nextSize = body.size;
+          const tiers: Record<string, { vcpus: number; memory_mib: number; disk_gib: number }> = {
+            micro: { vcpus: 1, memory_mib: 2048, disk_gib: 25 },
+            small: { vcpus: 2, memory_mib: 4096, disk_gib: 50 },
+            default: { vcpus: 4, memory_mib: 8192, disk_gib: 80 },
+            large: { vcpus: 8, memory_mib: 16384, disk_gib: 160 },
+            xlarge: { vcpus: 16, memory_mib: 32768, disk_gib: 300 },
+          };
+          const spec = tiers[String(nextSize)];
+          if (!spec || previousSize === nextSize) {
+            send(400, { error: "same_size", message: "invalid or unchanged size" });
+            return;
+          }
+          sbx.size = nextSize;
+          send(200, {
+            sandbox: sbx,
+            previous_size: previousSize,
+            size: nextSize,
+            vcpus: spec.vcpus,
+            memory_mib: spec.memory_mib,
+            disk_gib: spec.disk_gib,
+            resized_live: true,
+            restarted: false,
+            disk_expanded: true,
+            detail: "Resized microVM in place without restart.",
+          });
           return;
         }
 
@@ -490,7 +529,12 @@ function startMockApi(): Promise<MockApi> {
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address() as AddressInfo;
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}`, networkPolicyPuts });
+      resolve({
+        server,
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        networkPolicyPuts,
+        listSandboxesQueries,
+      });
     });
   });
 }
@@ -574,7 +618,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 157 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 158 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -595,7 +639,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 157, `expected 157 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 158, `expected 158 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [
@@ -655,6 +699,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_configure_vlan_tailscale",
       "ring0_disconnect_vlan_tailscale",
       "ring0_update_volume",
+      "ring0_resize_sandbox",
     ]) {
       assert.ok(toolNames.has(legacy), `missing expected tool '${legacy}'`);
     }
@@ -702,6 +747,11 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.equal("freeze_on_failure" in startRunTool.inputSchema.properties, true);
     assert.equal("freeze_ttl_hours" in startRunTool.inputSchema.properties, true);
 
+    const resizeTool = listedTools.find((t) => t.name === "ring0_resize_sandbox");
+    assert.ok(resizeTool);
+    assert.equal("sandbox_id" in resizeTool.inputSchema.properties, true);
+    assert.equal("size" in resizeTool.inputSchema.properties, true);
+
     const createResp = await mcp.sendRequest(3, "tools/call", {
       name: "ring0_create_sandbox",
       arguments: { name: "mcp-worker", size: "small" },
@@ -710,6 +760,22 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     const created = JSON.parse(createResp.result.content[0].text as string);
     assert.equal(created.id, "sbx-mcp-1");
     assert.equal(created.size, "small");
+
+    const resizeResp = await mcp.sendRequest(301, "tools/call", {
+      name: "ring0_resize_sandbox",
+      arguments: { sandbox_id: created.id, size: "default" },
+    });
+    assert.equal(resizeResp.result.isError, false);
+    const resized = JSON.parse(resizeResp.result.content[0].text as string);
+    assert.equal(resized.previous_size, "small");
+    assert.equal(resized.size, "default");
+    assert.equal(resized.vcpus, 4);
+    assert.equal(resized.memory_mib, 8192);
+    assert.equal(resized.disk_gib, 80);
+    assert.equal(resized.resized_live, true);
+    assert.equal(resized.restarted, false);
+    assert.equal(resized.disk_expanded, true);
+    assert.equal(resized.sandbox.size, "default");
 
     const execResp = await mcp.sendRequest(4, "tools/call", {
       name: "ring0_exec",
@@ -838,6 +904,26 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       arguments: {},
     });
     assert.equal(JSON.parse(sandboxesResp.result.content[0].text as string).length, 2);
+    assert.deepEqual(mock.listSandboxesQueries.at(-1), {});
+
+    const filteredSandboxesResp = await mcp.sendRequest(110, "tools/call", {
+      name: "ring0_list_sandboxes",
+      arguments: {
+        state: "running",
+        size: "small",
+        name: "mcp",
+        limit: 10,
+        offset: 1,
+      },
+    });
+    assert.equal(filteredSandboxesResp.result.isError, false);
+    assert.deepEqual(mock.listSandboxesQueries.at(-1), {
+      state: "running",
+      size: "small",
+      name: "mcp",
+      limit: "10",
+      offset: "1",
+    });
 
     const destroyResp = await mcp.sendRequest(12, "tools/call", {
       name: "ring0_destroy_sandbox",

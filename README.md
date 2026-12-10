@@ -1,6 +1,6 @@
 # `@ring0/mcp-server`
 
-Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **157 tools** at 100% parity with the Control Plane REST API and official SDKs.
+Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **158 tools** at 100% parity with the Control Plane REST API and official SDKs.
 
 ## Option 1: Hosted MCP Server with Browser OAuth 2.1 (Recommended)
 
@@ -42,13 +42,13 @@ Optionally narrow the exposed toolset list with `--toolsets` or `RING0_MCP_TOOLS
 RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files,runs,network
 ```
 
-## Full API Parity (157 Tools Across 18 Toolsets)
+## Full API Parity (158 Tools Across 18 Toolsets)
 
-Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 157-tool catalog:
+Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 158-tool catalog:
 
 | Toolset | Tools | Capabilities |
 | :--- | :---: | :--- |
-| `sandboxes` | 20 | Create, list, inspect, update, destroy, hibernate, wake, stop, live fork, recover, metrics, preview tokens, sync exec, schedules, and semantic checkpoints/rewind |
+| `sandboxes` | 21 | Create, list, inspect, update, resize, destroy, hibernate, wake, stop, live fork, recover, metrics, preview tokens, sync exec, schedules, and semantic checkpoints/rewind |
 | `files` | 2 | Read and write UTF-8 or base64 files directly over the out-of-band control channel |
 | `runs` | 6 | Disconnect-safe durable runs (`start`, `list`, `get`, cursor-resumable `read_run_output`, `cancel`) and multi-turn `prompt_sandbox` |
 | `network` | 22 | Safe YOLO egress policies, auto-tightening observations/lock/allow/relearn, doom-loop guardrails, VCR cassettes/flush, human approvals, private L3 VLANs, and host-side VLAN Tailscale peering |
