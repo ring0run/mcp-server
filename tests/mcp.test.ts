@@ -1114,6 +1114,44 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
           approval_webhook_url: "",
         },
       ],
+      redis_rules: [
+        {
+          id: "redis-staging",
+          host_alias: "redis.internal",
+          listen_port: 6379,
+          upstream_host: "redis.staging.example.com",
+          upstream_port: 6379,
+          upstream_username: "agent_ro",
+          upstream_password: "secret:STAGING_REDIS_PASS",
+          upstream_tls: true,
+          upstream_db: 2,
+          dummy_password: "dummy_redis_pw",
+          mode: "approve_writes",
+          allow_key_prefixes: ["agent:", "cache:"],
+          approval_timeout_secs: 300,
+          approval_hibernate_after_secs: 60,
+          approval_webhook_url: "",
+        },
+      ],
+      mysql_rules: [
+        {
+          id: "mysql-staging",
+          host_alias: "mysql.internal",
+          listen_port: 3306,
+          upstream_host: "mysql.staging.example.com",
+          upstream_port: 3306,
+          upstream_database: "staging_app",
+          upstream_user: "app_svc",
+          upstream_password: "secret:STAGING_MYSQL_PASS",
+          upstream_tls: true,
+          dummy_user: "agent",
+          dummy_password: "dummy_mysql_pw",
+          mode: "approve_destructive",
+          approval_timeout_secs: 300,
+          approval_hibernate_after_secs: 60,
+          approval_webhook_url: "",
+        },
+      ],
       doom_loop_guard: {
         enabled: true,
         max_spend_usd: 5,
@@ -1133,6 +1171,14 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     const recorded = mock.networkPolicyPuts[mock.networkPolicyPuts.length - 1];
     assert.equal(recorded.sandboxId, created.id);
     assert.deepEqual(recorded.body, expectedPolicy);
+    assert.equal(
+      (recorded.body.redis_rules as Array<Record<string, unknown>>)?.[0]?.host_alias,
+      "redis.internal",
+    );
+    assert.equal(
+      (recorded.body.mysql_rules as Array<Record<string, unknown>>)?.[0]?.host_alias,
+      "mysql.internal",
+    );
     assert.equal("policy" in recorded.body, false, "PUT body must NOT wrap policy inside { policy: ... }");
 
     // Non-plain-object policy values must fail validation without hitting the API
