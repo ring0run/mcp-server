@@ -108,7 +108,7 @@
           },
           "network_policy": {
             "type": "object",
-            "description": "Host-enforced Safe YOLO egress/ingress policy (outbound, allow_domains, credentials, budgets, approvals, wire rules)."
+            "description": "Host-enforced Safe YOLO egress/ingress policy (outbound, allow_domains, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals, and git_rules, postgres_rules, ssh_rules)."
           },
           "max_llm_spend_usd": {
             "type": "number",
@@ -1212,7 +1212,7 @@
           },
           "policy": {
             "type": "object",
-            "description": "Full NetworkPolicy object (outbound, inbound, allow_domains, learn_window_secs, credentials, budgets, approvals, git_rules, postgres_rules, ssh_rules)."
+            "description": "Full NetworkPolicy object (outbound, inbound, allow_domains, learn_window_secs, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals, git_rules, postgres_rules, and pinned host-key ssh_rules for SSH and Git-over-SSH)."
           }
         },
         "additionalProperties": false,
