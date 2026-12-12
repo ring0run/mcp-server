@@ -1152,6 +1152,46 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
           approval_webhook_url: "",
         },
       ],
+      mongo_rules: [
+        {
+          id: "mongo-staging",
+          host_alias: "mongo.internal",
+          listen_port: 27017,
+          upstream_host: "mongo.staging.example.com",
+          upstream_port: 27017,
+          upstream_database: "staging_app",
+          auth_source: "admin",
+          upstream_user: "app_svc",
+          upstream_password: "secret:STAGING_MONGO_PASS",
+          upstream_tls: true,
+          dummy_user: "agent",
+          dummy_password: "dummy_mongo_pw",
+          mode: "approve_writes",
+          approval_timeout_secs: 300,
+          approval_hibernate_after_secs: 60,
+          approval_webhook_url: "",
+        },
+      ],
+      kafka_rules: [
+        {
+          id: "kafka-staging",
+          host_alias: "kafka.internal",
+          listen_port: 9092,
+          upstream_host: "kafka.staging.example.com",
+          upstream_port: 9092,
+          sasl_mechanism: "SCRAM-SHA-256",
+          sasl_username: "kafka_svc",
+          sasl_password: "secret:STAGING_KAFKA_PASS",
+          upstream_tls: true,
+          dummy_username: "agent",
+          dummy_password: "dummy_kafka_pw",
+          mode: "approve_writes",
+          allow_topics: ["events.staging", "agent-tasks"],
+          approval_timeout_secs: 300,
+          approval_hibernate_after_secs: 60,
+          approval_webhook_url: "",
+        },
+      ],
       doom_loop_guard: {
         enabled: true,
         max_spend_usd: 5,
@@ -1178,6 +1218,26 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.equal(
       (recorded.body.mysql_rules as Array<Record<string, unknown>>)?.[0]?.host_alias,
       "mysql.internal",
+    );
+    assert.equal(
+      (recorded.body.mongo_rules as Array<Record<string, unknown>>)?.[0]?.host_alias,
+      "mongo.internal",
+    );
+    assert.equal(
+      (recorded.body.mongo_rules as Array<Record<string, unknown>>)?.[0]?.auth_source,
+      "admin",
+    );
+    assert.equal(
+      (recorded.body.kafka_rules as Array<Record<string, unknown>>)?.[0]?.host_alias,
+      "kafka.internal",
+    );
+    assert.equal(
+      (recorded.body.kafka_rules as Array<Record<string, unknown>>)?.[0]?.sasl_mechanism,
+      "SCRAM-SHA-256",
+    );
+    assert.deepEqual(
+      (recorded.body.kafka_rules as Array<Record<string, unknown>>)?.[0]?.allow_topics,
+      ["events.staging", "agent-tasks"],
     );
     assert.equal("policy" in recorded.body, false, "PUT body must NOT wrap policy inside { policy: ... }");
 
