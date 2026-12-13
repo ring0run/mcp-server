@@ -1,6 +1,8 @@
 # `@ring0/mcp-server`
 
-Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **158 tools** at 100% parity with the Control Plane REST API and official SDKs.
+Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **159 tools** at 100% parity with the Control Plane REST API and official SDKs.
+
+MCP access requires a subscribed organization. The `ring0_demo_info` tool returns the Console link and time limits. Demo sessions run only in the browser.
 
 ## Option 1: Hosted MCP Server with Browser OAuth 2.1 (Recommended)
 
@@ -42,9 +44,9 @@ Optionally narrow the exposed toolset list with `--toolsets` or `RING0_MCP_TOOLS
 RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files,runs,network
 ```
 
-## Full API Parity (158 Tools Across 18 Toolsets)
+## Full API Parity (159 Tools Across 18 Toolsets)
 
-Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 158-tool catalog:
+Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 159-tool catalog:
 
 | Toolset | Tools | Capabilities |
 | :--- | :---: | :--- |
@@ -65,7 +67,7 @@ Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `
 | `automation` | 9 | HMAC-signed lifecycle webhooks and one-tap Slack interactive approvals |
 | `orgs` | 5 | Multi-organization workspaces and active org switching |
 | `ci` | 11 | Ephemeral bare-metal GitHub Actions runners, jobs, and GitHub App installation linking |
-| `account` | 10 | Health, caller identity, console overview, billing balance, plans, checkout/portal links, nodes, audit logs, and WebSocket tickets |
+| `account` | 11 | Health, caller identity, console overview, billing balance, plans, demo information, checkout/portal links, nodes, audit logs, and WebSocket tickets |
 
 ## Using with AI Agents
 

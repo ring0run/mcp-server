@@ -618,7 +618,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 158 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 159 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -639,7 +639,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 158, `expected 158 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 159, `expected 159 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [

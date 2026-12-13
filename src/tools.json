@@ -62,7 +62,7 @@
           },
           "idle_hibernate_secs": {
             "type": "integer",
-            "description": "Auto-hibernate idle timeout in seconds (defaults to 900 on Free and 1800 on paid plans; 0 disables)."
+            "description": "Auto-hibernate idle timeout in seconds (defaults to 1800, set 0 to disable)."
           },
           "hard_ttl_secs": {
             "type": "integer",
@@ -4053,7 +4053,6 @@
             "type": "string",
             "description": "Optional plan tier.",
             "enum": [
-              "free",
               "indie",
               "pro",
               "scale"
@@ -5223,6 +5222,42 @@
       }
     },
     {
+      "name": "ring0_demo_info",
+      "toolset": "account",
+      "description": "Get the Console demo link and time limits. Only the web Console can start and operate a demo.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/demo",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "info"
+            ],
+            "description": "Read demo information."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action"
+        ]
+      }
+    },
+    {
       "name": "ring0_create_billing_checkout",
       "toolset": "account",
       "description": "Generate a Stripe Checkout URL to upgrade plan or purchase prepaid compute credits.",
@@ -5248,7 +5283,6 @@
             "type": "string",
             "description": "Target plan tier to subscribe to.",
             "enum": [
-              "free",
               "indie",
               "pro",
               "scale"
