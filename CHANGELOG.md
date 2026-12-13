@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0 (2026-12-13)
+
+
+### Features
+
+* Updated egress controls for SSH, HTTP/2 and gRPC. (5b9bc2f)
+* Updated egress controls for Redis and MySQL. (5d0d6e5)
+* Updated egress controls for MongoDB and Kafka. (26d58a6)
+* Regular compute requires a subscription. Verified personal accounts can try a temporary demo in the Console. (204e7cf)
+
 ## 0.7.0 (2026-12-10)
 
 
