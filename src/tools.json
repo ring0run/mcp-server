@@ -3805,7 +3805,7 @@
       "name": "ring0_list_ssh_keys",
       "toolset": "access",
       "privilege": "agent",
-      "description": "List organization SSH public keys automatically authorized on new sandboxes.",
+      "description": "List organization SSH public keys automatically authorized on new and running sandboxes.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
