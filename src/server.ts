@@ -1,7 +1,7 @@
 /**
  * @ring0/mcp-server: MCP JSON-RPC 2.0 stdio server for ring0.run (zero third-party dependencies).
  *
- * Drives all 159 tools directly from the canonical `tools.json` manifest so local stdio
+ * Drives all 184 tools directly from the canonical `tools.json` manifest so local stdio
  * and hosted Streamable HTTP (`https://api.ring0.run/mcp`) stay at 100% API parity.
  */
 
@@ -12,7 +12,7 @@ import { Ring0Client, Ring0Error } from "@ring0/sdk";
 
 export const SERVER_INFO = {
   name: "ring0-mcp-server",
-  version: "0.8.0", // x-release-please-version
+  version: "0.9.0", // x-release-please-version
 } as const;
 
 /**
@@ -69,9 +69,20 @@ interface CatalogHttpSpec {
   responseMode: "json" | "image" | "sse_collect" | "empty";
 }
 
+export type McpToolPrivilege = "agent" | "operator";
+
 interface CatalogToolEntry extends McpToolDefinition {
   toolset: string;
+  privilege: McpToolPrivilege;
   http: CatalogHttpSpec;
+}
+
+/**
+ * Deny-by-default privilege check: only tools explicitly classified as `"agent"` in the
+ * canonical catalog may be listed or invoked under ambient CLI fallback credentials.
+ */
+export function isAgentToolPrivilege(entry: { privilege?: unknown } | undefined): boolean {
+  return entry?.privilege === "agent";
 }
 
 interface ToolCatalogFile {
@@ -118,21 +129,6 @@ export interface Ring0McpServerOptions {
   allowAdminTools?: boolean;
 }
 
-/**
- * High-privilege approval and API key management tools disabled by default when the stdio
- * MCP server falls back to ambient CLI credentials (`~/.config/ring0/credentials.json`).
- */
-export const RESTRICTED_OPERATOR_TOOLS: ReadonlySet<string> = new Set([
-  "ring0_resolve_approval",
-  "ring0_create_api_key",
-  "ring0_update_api_key_scopes",
-  "ring0_lock_api_key",
-  "ring0_relearn_api_key",
-  "ring0_revoke_api_key",
-  "ring0_configure_slack_approvals",
-  "ring0_delete_slack_approvals",
-]);
-
 const CATALOG: ToolCatalogFile = JSON.parse(
   fs.readFileSync(new URL("./tools.json", import.meta.url), "utf8"),
 ) as ToolCatalogFile;
@@ -142,6 +138,15 @@ export const TOOL_CATALOG_VERSION = CATALOG.version;
 const ALL_CATALOG_ENTRIES: readonly CatalogToolEntry[] = CATALOG.tools;
 const ENTRY_BY_NAME = new Map<string, CatalogToolEntry>(
   ALL_CATALOG_ENTRIES.map((entry) => [entry.name, entry]),
+);
+
+/**
+ * Operator-privilege tools disabled by default when the stdio MCP server falls back to
+ * ambient CLI credentials (`~/.config/ring0/credentials.json`). Derived deny-by-default
+ * from `tools.json`: any tool whose `privilege !== "agent"` is restricted.
+ */
+export const RESTRICTED_OPERATOR_TOOLS: ReadonlySet<string> = new Set(
+  ALL_CATALOG_ENTRIES.filter((entry) => !isAgentToolPrivilege(entry)).map((entry) => entry.name),
 );
 
 function toPublicToolDefinition(entry: CatalogToolEntry): McpToolDefinition {
@@ -578,7 +583,7 @@ export class Ring0McpServer {
       ? ALL_CATALOG_ENTRIES.filter((entry) => filterSet.has(entry.toolset.toLowerCase()))
       : ALL_CATALOG_ENTRIES;
     const entries = this._restrictOperatorTools
-      ? toolsetEntries.filter((entry) => !RESTRICTED_OPERATOR_TOOLS.has(entry.name))
+      ? toolsetEntries.filter((entry) => isAgentToolPrivilege(entry))
       : toolsetEntries;
 
     this._activeToolEntries = new Map(entries.map((entry) => [entry.name, entry]));
@@ -663,12 +668,9 @@ export class Ring0McpServer {
           !Array.isArray(params.arguments)
             ? (params.arguments as Record<string, unknown>)
             : {};
-        if (
-          this._restrictOperatorTools &&
-          typeof toolName === "string" &&
-          RESTRICTED_OPERATOR_TOOLS.has(toolName)
-        ) {
-          result = this._restrictedOperatorToolError(toolName);
+        const catalogEntry = typeof toolName === "string" ? ENTRY_BY_NAME.get(toolName) : undefined;
+        if (this._restrictOperatorTools && catalogEntry && !isAgentToolPrivilege(catalogEntry)) {
+          result = this._restrictedOperatorToolError(catalogEntry.name);
         } else if (typeof toolName !== "string" || !this._activeToolEntries.has(toolName)) {
           return {
             jsonrpc: "2.0",
@@ -748,12 +750,12 @@ export class Ring0McpServer {
     args: Record<string, unknown>,
   ): Promise<McpCallToolResult> {
     try {
-      if (this._restrictOperatorTools && RESTRICTED_OPERATOR_TOOLS.has(name)) {
-        return this._restrictedOperatorToolError(name);
-      }
       const entry = this._activeToolEntries.get(name) ?? ENTRY_BY_NAME.get(name);
       if (!entry) {
         throw new Error(`Unsupported tool: ${name}`);
+      }
+      if (this._restrictOperatorTools && !isAgentToolPrivilege(entry)) {
+        return this._restrictedOperatorToolError(entry.name);
       }
       validateArguments(entry, args);
 

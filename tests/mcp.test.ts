@@ -11,6 +11,7 @@ import {
   IMPLEMENTED_HTTP_SPEC_KEYS,
   RESTRICTED_OPERATOR_TOOLS,
   Ring0McpServer,
+  isAgentToolPrivilege,
   readLocalCredentialsFallback,
   validatePathSegment,
 } from "../src/server.js";
@@ -522,6 +523,391 @@ function startMockApi(): Promise<MockApi> {
         return;
       }
 
+      // Procedures mock endpoints (15 routes)
+      if (method === "GET" && pathname === "/api/v1/procedures") {
+        const parsedUrl = new URL(reqUrl, "http://127.0.0.1");
+        send(200, {
+          procedures: [
+            {
+              id: "proc_mcp001",
+              org_id: "org-1",
+              slug: "issue-refund",
+              name: "Issue Refund",
+              description: "Refund a charge safely",
+              status: parsedUrl.searchParams.get("status") ?? "active",
+              active_revision: 1,
+              latest_revision: 1,
+              policy: { auto_approve_max: 50000, policy_field: "refund_cents" },
+              pinned_tests: [],
+              invocation_count: 1,
+              pending_approvals_count: 0,
+              created_at: 1797379200,
+              updated_at: 1797379200,
+            },
+          ],
+          filter_status: parsedUrl.searchParams.get("status"),
+          filter_limit: parsedUrl.searchParams.get("limit"),
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures") {
+        send(201, {
+          procedure: {
+            id: "proc_mcp001",
+            org_id: "org-1",
+            slug: body.slug,
+            name: body.name,
+            description: body.description,
+            status: "draft",
+            active_revision: null,
+            latest_revision: 1,
+            policy: body.policy ?? {},
+            pinned_tests: [],
+            invocation_count: 0,
+            pending_approvals_count: 0,
+            created_at: 1797379200,
+            updated_at: 1797379200,
+          },
+          revision: {
+            id: "prev_mcp001",
+            procedure_id: "proc_mcp001",
+            revision: 1,
+            status: "draft",
+            summary: "Initial draft",
+            source_go: body.source_go,
+            input_schema: body.input_schema,
+            output_schema: body.output_schema,
+            requested_capabilities: body.requested_capabilities ?? [],
+            authorized_capabilities: [],
+            fixtures: body.fixtures ?? [],
+            authority: body.authority ?? null,
+            created_at: 1797379200,
+            updated_at: 1797379200,
+          },
+        });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/procedures/proc_mcp001") {
+        send(200, {
+          procedure: {
+            id: "proc_mcp001",
+            slug: "issue-refund",
+            status: "active",
+            active_revision: 2,
+            latest_revision: 2,
+          },
+          revisions: [{ id: "prev_mcp001", revision: 1 }, { id: "prev_mcp002", revision: 2 }],
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures/proc_mcp001/revisions") {
+        send(201, {
+          procedure: { id: "proc_mcp001", latest_revision: 2 },
+          revision: {
+            id: "prev_mcp002",
+            procedure_id: "proc_mcp001",
+            revision: 2,
+            status: "draft",
+            summary: body.summary,
+            source_go: body.source_go,
+            authority: body.authority ?? null,
+          },
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures/proc_mcp001/simulate") {
+        send(200, {
+          procedure: { id: "proc_mcp001", latest_revision: body.revision ?? 2 },
+          revision: { id: "prev_mcp002", revision: body.revision ?? 2, status: "simulated" },
+          simulation: {
+            passed: true,
+            build_ok: true,
+            static_checks_ok: true,
+            run_adversarial: body.run_adversarial ?? true,
+          },
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures/proc_mcp001/submit") {
+        send(200, {
+          procedure: { id: "proc_mcp001", status: "pending_approval" },
+          revision: { id: "prev_mcp002", revision: body.revision ?? 2, status: "pending_approval" },
+          review_url: "https://ring0.run/console/procedures/proc_mcp001?revision=2",
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures/proc_mcp001/test-input") {
+        send(200, {
+          simulation_run: {
+            name: "custom_input",
+            category: "custom",
+            passed: true,
+            status: body.simulate_decision === "deny" ? "rejected" : "completed",
+            input_echo: body.input,
+            authority_grant_echo: body.authority_grant ?? null,
+            simulate_drift: Boolean(body.simulate_drift),
+            duration_ms: 12,
+          },
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures/proc_mcp001/test-cases") {
+        send(201, {
+          procedure: { id: "proc_mcp001", pinned_tests: [{ name: body.name }] },
+          test_case: {
+            id: "ptest_mcp001",
+            name: body.name,
+            input: body.input,
+            expected_status: body.expected_status,
+            expected_decision: body.expected_decision ?? null,
+          },
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures/proc_mcp001/approve") {
+        send(200, {
+          procedure: {
+            id: "proc_mcp001",
+            status: "active",
+            active_revision: body.revision ?? 2,
+          },
+          revision: {
+            id: "prev_mcp002",
+            revision: body.revision ?? 2,
+            status: body.action === "approve" ? "approved" : body.action,
+            review_note: body.note ?? null,
+          },
+        });
+        return;
+      }
+      if (method === "PUT" && pathname === "/api/v1/procedures/proc_mcp001/policy") {
+        send(200, {
+          procedure: {
+            id: "proc_mcp001",
+            status: body.status ?? "active",
+            policy: {
+              auto_approve_max: body.auto_approve_max ?? 50000,
+              policy_field: body.policy_field ?? "refund_cents",
+              require_approval_always: Boolean(body.require_approval_always),
+            },
+          },
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures/proc_mcp001/invoke") {
+        send(202, {
+          invocation_id: "pinv_mcp001",
+          procedure_id: "proc_mcp001",
+          procedure_slug: "issue-refund",
+          revision: body.revision ?? 2,
+          idempotency_key: body.idempotency_key ?? null,
+          grant_id_echo: body.grant_id ?? null,
+          input: body.input,
+          status: "awaiting_approval",
+        });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/procedures/proc_mcp001/invocations") {
+        const parsedUrl = new URL(reqUrl, "http://127.0.0.1");
+        send(200, {
+          invocations: [
+            {
+              invocation_id: "pinv_mcp001",
+              procedure_id: "proc_mcp001",
+              status: parsedUrl.searchParams.get("status") ?? "awaiting_approval",
+            },
+          ],
+          filter_limit: parsedUrl.searchParams.get("limit"),
+        });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/procedures/proc_mcp001/invocations/pinv_mcp001") {
+        send(200, {
+          invocation_id: "pinv_mcp001",
+          procedure_id: "proc_mcp001",
+          status: "awaiting_approval",
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures/proc_mcp001/invocations/pinv_mcp001/decide") {
+        send(200, {
+          invocation_id: "pinv_mcp001",
+          procedure_id: "proc_mcp001",
+          status: body.decision === "approve" ? "completed" : "rejected",
+          approval: { decision: body.decision, note: body.note ?? null },
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/procedures/proc_mcp001/invocations/pinv_mcp001/action") {
+        send(200, {
+          invocation_id: "pinv_mcp001",
+          procedure_id: "proc_mcp001",
+          status: body.action === "cancel" ? "cancelled" : "completed",
+          last_action: body.action,
+        });
+        return;
+      }
+
+      // Event-Bound Authority mock endpoints
+      if (method === "GET" && pathname === "/api/v1/authority/sources") {
+        send(200, {
+          sources: [
+            {
+              id: "asrc_mcp001",
+              org_id: "org-1",
+              slug: "stripe-refund-events",
+              name: "Stripe Refund Events",
+              status: "active",
+              version: 1,
+              ingest_mode: "standard_webhooks",
+              has_signing_secret: true,
+            },
+          ],
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/authority/sources") {
+        send(201, {
+          id: "asrc_mcp001",
+          org_id: "org-1",
+          slug: body.slug,
+          name: body.name,
+          status: "active",
+          version: 1,
+          ingest_mode: body.ingest_mode,
+          ingest_url:
+            body.ingest_mode === "api_mint"
+              ? null
+              : "https://api.ring0.run/api/v1/authority/ingest/tok_mcp001",
+          allowed_procedures: body.allowed_procedures ?? [],
+          signing_secret:
+            body.ingest_mode === "standard_webhooks" ? "whsec_mcp_generated_123456" : undefined,
+        });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/authority/sources/asrc_mcp001") {
+        send(200, {
+          source: {
+            id: "asrc_mcp001",
+            slug: "stripe-refund-events",
+            status: "active",
+            version: 1,
+          },
+          recent_deliveries: [
+            {
+              id: "adlv_mcp001",
+              source_id: "asrc_mcp001",
+              status: "minted",
+              reason: "ok",
+              grant_id: "agrt_mcp001",
+            },
+          ],
+        });
+        return;
+      }
+      if (method === "PUT" && pathname === "/api/v1/authority/sources/asrc_mcp001") {
+        send(200, {
+          id: "asrc_mcp001",
+          slug: "stripe-refund-events",
+          status: body.status ?? "active",
+          version: 2,
+          default_ttl_secs: body.default_ttl_secs ?? 3600,
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/authority/sources/asrc_mcp001/rotate-secret") {
+        send(200, {
+          id: "asrc_mcp001",
+          version: 3,
+          grace_period_secs_echo: body.grace_period_secs ?? 3600,
+          signing_secret: "whsec_mcp_rotated_654321",
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/authority/sources/asrc_mcp001/test-extract") {
+        send(200, {
+          valid: true,
+          event_type: "charge.dispute.closed",
+          external_event_id: body.webhook_id ?? "evt_mcp_1",
+          business_operation_id: "ch_mcp_1",
+          facts: { charge_id: "ch_mcp_1", max_refund_cents: 5000 },
+          agent_visible_facts: { charge_id: "ch_mcp_1" },
+          guest_visible_facts: { charge_id: "ch_mcp_1", max_refund_cents: 5000 },
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/authority/sources/asrc_mcp001/events") {
+        send(201, {
+          accepted: true,
+          deduplicated: false,
+          grant: {
+            id: "agrt_mcp001",
+            source_id: "asrc_mcp001",
+            source_slug: "stripe-refund-events",
+            status: "active",
+          },
+        });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/authority/grants") {
+        const parsedUrl = new URL(reqUrl, "http://127.0.0.1");
+        send(200, {
+          grants: [
+            {
+              id: "agrt_mcp001",
+              source_id: parsedUrl.searchParams.get("source_id") ?? "asrc_mcp001",
+              source_slug: "stripe-refund-events",
+              status: parsedUrl.searchParams.get("status") ?? "active",
+              visible_facts: { charge_id: "ch_mcp_1" },
+            },
+          ],
+          filter_procedure_id: parsedUrl.searchParams.get("procedure_id"),
+          filter_limit: parsedUrl.searchParams.get("limit"),
+        });
+        return;
+      }
+      if (method === "GET" && pathname === "/api/v1/authority/grants/agrt_mcp001") {
+        send(200, {
+          grant: {
+            id: "agrt_mcp001",
+            source_id: "asrc_mcp001",
+            source_slug: "stripe-refund-events",
+            status: "active",
+            facts: { charge_id: "ch_mcp_1", max_refund_cents: 5000 },
+          },
+          transitions: [
+            {
+              id: "atrn_mcp001",
+              grant_id: "agrt_mcp001",
+              from_status: "none",
+              to_status: "active",
+            },
+          ],
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/authority/grants/agrt_mcp001/revoke") {
+        send(200, {
+          grant: {
+            id: "agrt_mcp001",
+            status: "revoked",
+            revoke_reason_echo: body.reason ?? null,
+          },
+          cancelled_invocation_id: "pinv_mcp001",
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/authority/grants/agrt_mcp001/reconcile") {
+        send(200, {
+          grant: {
+            id: "agrt_mcp001",
+            status: body.action === "mark_consumed" ? "consumed" : "closed",
+            reconcile_note: body.note,
+          },
+        });
+        return;
+      }
+
       send(404, { error: "not_found", message: `unhandled ${method} ${pathname}` });
     });
   });
@@ -618,7 +1004,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 159 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 184 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -639,7 +1025,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 159, `expected 159 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 184, `expected 184 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [
@@ -700,6 +1086,32 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_disconnect_vlan_tailscale",
       "ring0_update_volume",
       "ring0_resize_sandbox",
+      "list_procedures",
+      "create_procedure",
+      "get_procedure",
+      "create_procedure_revision",
+      "simulate_procedure",
+      "submit_procedure_for_approval",
+      "test_procedure_input",
+      "save_procedure_test_case",
+      "approve_procedure",
+      "update_procedure_policy",
+      "invoke_procedure",
+      "list_procedure_invocations",
+      "get_procedure_invocation",
+      "decide_procedure_approval",
+      "act_on_procedure_invocation",
+      "list_authority_sources",
+      "create_authority_source",
+      "get_authority_source",
+      "update_authority_source",
+      "rotate_authority_source_secret",
+      "test_authority_source_extract",
+      "mint_authority_event",
+      "list_authority_grants",
+      "get_authority_grant",
+      "revoke_authority_grant",
+      "reconcile_authority_grant",
     ]) {
       assert.ok(toolNames.has(legacy), `missing expected tool '${legacy}'`);
     }
@@ -1057,6 +1469,273 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       purge: true,
     });
     assert.equal(purgedRace.purged, true);
+  });
+
+  it("executes all 15 Procedures MCP tools end-to-end", async () => {
+    const callOk = async (id: number, name: string, args: Record<string, unknown>) => {
+      const resp = await mcp.sendRequest(id, "tools/call", { name, arguments: args });
+      assert.equal(resp.result.isError, false, `${name} failed: ${JSON.stringify(resp.result)}`);
+      return JSON.parse(resp.result.content[0].text as string);
+    };
+
+    const createdProc = await callOk(401, "create_procedure", {
+      slug: "issue-refund",
+      name: "Issue Refund",
+      description: "Refund a Stripe charge safely",
+      source_go: "package procedure\n",
+      input_schema: { type: "object", required: ["charge_id"] },
+      output_schema: { type: "object", required: ["decision"] },
+      requested_capabilities: [
+        { kind: "read", domain: "api.stripe.com", methods: ["GET"], path_prefix: "/v1/charges/" },
+      ],
+      fixtures: [{ name: "small_refund_ok", kind: "golden", input: { charge_id: "ch_1" } }],
+      policy: { auto_approve_max: 50000, policy_field: "refund_cents" },
+    });
+    assert.equal(createdProc.procedure.id, "proc_mcp001");
+    assert.equal(createdProc.revision.revision, 1);
+
+    const listedProcs = await callOk(402, "list_procedures", { status: "active", limit: 25 });
+    assert.equal(listedProcs.procedures.length, 1);
+    assert.equal(listedProcs.filter_status, "active");
+    assert.equal(listedProcs.filter_limit, "25");
+
+    const fetchedProc = await callOk(403, "get_procedure", { procedure_id: "proc_mcp001" });
+    assert.equal(fetchedProc.procedure.slug, "issue-refund");
+    assert.equal(fetchedProc.revisions.length, 2);
+
+    const rev2 = await callOk(404, "create_procedure_revision", {
+      procedure_id: "proc_mcp001",
+      summary: "Tighten amount bounds",
+      source_go: "package procedure\n// rev 2\n",
+    });
+    assert.equal(rev2.revision.revision, 2);
+
+    const sim = await callOk(405, "simulate_procedure", {
+      procedure_id: "proc_mcp001",
+      revision: 2,
+      run_adversarial: true,
+    });
+    assert.equal(sim.simulation.passed, true);
+    assert.equal(sim.simulation.run_adversarial, true);
+
+    const submitted = await callOk(406, "submit_procedure_for_approval", {
+      procedure_id: "proc_mcp001",
+      revision: 2,
+    });
+    assert.equal(submitted.revision.status, "pending_approval");
+    assert.match(submitted.review_url, /proc_mcp001/);
+
+    const tested = await callOk(407, "test_procedure_input", {
+      procedure_id: "proc_mcp001",
+      revision: 2,
+      input: { charge_id: "ch_1", refund_cents: 80000 },
+      simulate_decision: "approve",
+      simulate_drift: false,
+    });
+    assert.equal(tested.simulation_run.status, "completed");
+
+    const pinned = await callOk(408, "save_procedure_test_case", {
+      procedure_id: "proc_mcp001",
+      name: "reject_over_limit",
+      input: { charge_id: "ch_1", refund_cents: 999999 },
+      expected_status: "rejected",
+      expected_decision: "denied",
+    });
+    assert.equal(pinned.test_case.name, "reject_over_limit");
+
+    const approved = await callOk(409, "approve_procedure", {
+      procedure_id: "proc_mcp001",
+      action: "approve",
+      revision: 2,
+      note: "Verified simulation traces",
+    });
+    assert.equal(approved.revision.status, "approved");
+
+    const policyUpdated = await callOk(410, "update_procedure_policy", {
+      procedure_id: "proc_mcp001",
+      status: "active",
+      auto_approve_max: 25000,
+      policy_field: "refund_cents",
+      require_approval_always: false,
+    });
+    assert.equal(policyUpdated.procedure.policy.auto_approve_max, 25000);
+
+    const invoked = await callOk(411, "invoke_procedure", {
+      procedure_id: "proc_mcp001",
+      input: { charge_id: "ch_1", refund_cents: 75000 },
+      revision: 2,
+      idempotency_key: "ticket-98412-1",
+    });
+    assert.equal(invoked.invocation_id, "pinv_mcp001");
+    assert.equal(invoked.idempotency_key, "ticket-98412-1");
+    assert.equal(invoked.status, "awaiting_approval");
+
+    const listedInvs = await callOk(412, "list_procedure_invocations", {
+      procedure_id: "proc_mcp001",
+      status: "awaiting_approval",
+      limit: 10,
+    });
+    assert.equal(listedInvs.invocations.length, 1);
+    assert.equal(listedInvs.filter_limit, "10");
+
+    const fetchedInv = await callOk(413, "get_procedure_invocation", {
+      procedure_id: "proc_mcp001",
+      invocation_id: "pinv_mcp001",
+    });
+    assert.equal(fetchedInv.invocation_id, "pinv_mcp001");
+
+    const decided = await callOk(414, "decide_procedure_approval", {
+      procedure_id: "proc_mcp001",
+      invocation_id: "pinv_mcp001",
+      decision: "approve",
+      note: "Approved by finance",
+    });
+    assert.equal(decided.status, "completed");
+
+    const acted = await callOk(415, "act_on_procedure_invocation", {
+      procedure_id: "proc_mcp001",
+      invocation_id: "pinv_mcp001",
+      action: "retry_outbox",
+      note: "Retry Slack notification",
+    });
+    assert.equal(acted.last_action, "retry_outbox");
+  });
+
+  it("executes all 11 Event-Bound Authority MCP tools and authority-bound procedure arguments end-to-end", async () => {
+    const callOk = async (id: number, name: string, args: Record<string, unknown>) => {
+      const resp = await mcp.sendRequest(id, "tools/call", { name, arguments: args });
+      assert.equal(resp.result.isError, false, `${name} failed: ${JSON.stringify(resp.result)}`);
+      return JSON.parse(resp.result.content[0].text as string);
+    };
+
+    const createdSrc = await callOk(451, "create_authority_source", {
+      slug: "stripe-refund-events",
+      name: "Stripe Refund Events",
+      ingest_mode: "standard_webhooks",
+      allowed_procedures: [{ procedure_id: "proc_mcp001" }],
+      event_type_field: "/type",
+      allowed_event_types: ["charge.dispute.closed"],
+      event_id_pointer: "@header:webhook-id",
+      business_operation_id_pointer: "/data/charge_id",
+      facts_schema: [
+        { name: "charge_id", pointer: "/data/charge_id", value_type: "string", agent_visible: true },
+      ],
+    });
+    assert.equal(createdSrc.id, "asrc_mcp001");
+    assert.equal(createdSrc.signing_secret, "whsec_mcp_generated_123456");
+
+    const listedSrcs = await callOk(452, "list_authority_sources", {});
+    assert.equal(listedSrcs.sources.length, 1);
+
+    const fetchedSrc = await callOk(453, "get_authority_source", { source_id: "asrc_mcp001" });
+    assert.equal(fetchedSrc.source.id, "asrc_mcp001");
+    assert.equal(fetchedSrc.recent_deliveries.length, 1);
+
+    const updatedSrc = await callOk(454, "update_authority_source", {
+      source_id: "asrc_mcp001",
+      status: "disabled",
+      default_ttl_secs: 7200,
+    });
+    assert.equal(updatedSrc.version, 2);
+    assert.equal(updatedSrc.status, "disabled");
+    assert.equal(updatedSrc.default_ttl_secs, 7200);
+
+    const rotatedSrc = await callOk(455, "rotate_authority_source_secret", {
+      source_id: "asrc_mcp001",
+      grace_period_secs: 1800,
+    });
+    assert.equal(rotatedSrc.signing_secret, "whsec_mcp_rotated_654321");
+    assert.equal(rotatedSrc.grace_period_secs_echo, 1800);
+
+    const extracted = await callOk(456, "test_authority_source_extract", {
+      source_id: "asrc_mcp001",
+      payload: { type: "charge.dispute.closed", data: { charge_id: "ch_mcp_1" } },
+      webhook_id: "msg_mcp_1",
+    });
+    assert.equal(extracted.valid, true);
+    assert.equal(extracted.external_event_id, "msg_mcp_1");
+
+    const minted = await callOk(457, "mint_authority_event", {
+      source_id: "asrc_mcp001",
+      payload: { id: "evt_mcp_1", type: "charge.dispute.closed", data: { charge_id: "ch_mcp_1" } },
+    });
+    assert.equal(minted.accepted, true);
+    assert.equal(minted.grant.id, "agrt_mcp001");
+
+    const grants = await callOk(458, "list_authority_grants", {
+      source_id: "asrc_mcp001",
+      procedure_id: "proc_mcp001",
+      status: "active",
+      limit: 25,
+    });
+    assert.equal(grants.grants.length, 1);
+    assert.equal(grants.filter_procedure_id, "proc_mcp001");
+    assert.equal(grants.filter_limit, "25");
+
+    const fetchedGrant = await callOk(459, "get_authority_grant", { grant_id: "agrt_mcp001" });
+    assert.equal(fetchedGrant.grant.id, "agrt_mcp001");
+    assert.equal(fetchedGrant.transitions.length, 1);
+
+    const revoked = await callOk(460, "revoke_authority_grant", {
+      grant_id: "agrt_mcp001",
+      reason: "customer_cancelled",
+    });
+    assert.equal(revoked.grant.status, "revoked");
+    assert.equal(revoked.cancelled_invocation_id, "pinv_mcp001");
+
+    const reconciled = await callOk(461, "reconcile_authority_grant", {
+      grant_id: "agrt_mcp001",
+      action: "mark_consumed",
+      note: "Confirmed upstream refund completed",
+    });
+    assert.equal(reconciled.grant.status, "consumed");
+    assert.equal(reconciled.grant.reconcile_note, "Confirmed upstream refund completed");
+
+    // Verify authority arguments on existing procedure MCP tools
+    const authProc = await callOk(462, "create_procedure", {
+      slug: "refund-eba",
+      name: "Refund EBA",
+      description: "Authority-bound refund",
+      source_go: "package procedure\n",
+      input_schema: { type: "object" },
+      output_schema: { type: "object" },
+      authority: {
+        require_grant: true,
+        allowed_source_ids: ["asrc_mcp001"],
+        waive_human_approval: true,
+      },
+    });
+    assert.equal(authProc.revision.authority.require_grant, true);
+
+    const authRev = await callOk(463, "create_procedure_revision", {
+      procedure_id: "proc_mcp001",
+      summary: "Update authority config",
+      source_go: "package procedure\n// v2\n",
+      authority: {
+        require_grant: true,
+        allowed_source_ids: ["asrc_mcp001"],
+        waive_human_approval: false,
+      },
+    });
+    assert.equal(authRev.revision.authority.require_grant, true);
+
+    const authSim = await callOk(464, "test_procedure_input", {
+      procedure_id: "proc_mcp001",
+      input: { refund_cents: 4500 },
+      authority_grant: {
+        source_id: "asrc_mcp001",
+        facts: { charge_id: "ch_mcp_1", max_refund_cents: 5000 },
+      },
+    });
+    assert.equal(authSim.simulation_run.authority_grant_echo.source_id, "asrc_mcp001");
+
+    const authInv = await callOk(465, "invoke_procedure", {
+      procedure_id: "proc_mcp001",
+      input: { refund_cents: 4500 },
+      idempotency_key: "eba-mcp-1",
+      grant_id: "agrt_mcp001",
+    });
+    assert.equal(authInv.grant_id_echo, "agrt_mcp001");
   });
 
   it("unwraps bodyRootArg for ring0_update_network_policy and validates all tools.json http spec keys", async () => {
@@ -1465,11 +2144,23 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       assert.equal(mismatchedServer.client.apiKey, "");
       assert.equal(mismatchedServer.client.apiUrl, "https://other.example.com");
 
-      // 3. Fallback CLI credentials block RESTRICTED_OPERATOR_TOOLS by default unless allowAdminTools is enabled
+      // 3. Fallback CLI credentials enforce deny-by-default privilege classification unless allowAdminTools is enabled
       process.env.RING0_API_URL = "";
       const guardedServer = new Ring0McpServer({});
       assert.equal(guardedServer.usedFallbackCredentials, true);
       assert.equal(guardedServer.allowAdminTools, false);
+
+      const catalogEntries = (
+        JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "src", "tools.json"), "utf8")) as {
+          tools: Array<{ name: string; toolset: string; privilege?: string }>;
+        }
+      ).tools;
+      const expectedAgentNames = new Set(
+        catalogEntries.filter((entry) => entry.privilege === "agent").map((entry) => entry.name),
+      );
+      const expectedOperatorNames = new Set(
+        catalogEntries.filter((entry) => entry.privilege !== "agent").map((entry) => entry.name),
+      );
 
       const guardedList = await guardedServer.handleMessage({
         jsonrpc: "2.0",
@@ -1477,14 +2168,30 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
         method: "tools/list",
         params: {},
       });
-      const guardedToolNames = new Set(
-        ((guardedList?.result as { tools: Array<{ name: string }> }).tools).map((t) => t.name),
+      const guardedTools = (guardedList?.result as { tools: Array<Record<string, unknown>> }).tools;
+      const guardedToolNames = new Set(guardedTools.map((t) => String(t.name)));
+      assert.equal(
+        guardedToolNames.size,
+        expectedAgentNames.size,
+        `fallback server must list only the ${expectedAgentNames.size} agent tools, got ${guardedToolNames.size}`,
       );
-      for (const restricted of RESTRICTED_OPERATOR_TOOLS) {
+      for (const tool of guardedTools) {
+        assert.equal(
+          expectedAgentNames.has(String(tool.name)),
+          true,
+          `fallback server must only list agent-privilege tools, found ${String(tool.name)}`,
+        );
+        assert.equal(
+          "privilege" in tool,
+          false,
+          `public MCP tool definition for ${String(tool.name)} must not expose internal privilege field`,
+        );
+      }
+      for (const restricted of expectedOperatorNames) {
         assert.equal(
           guardedToolNames.has(restricted),
           false,
-          `fallback server must hide restricted tool ${restricted} from tools/list`,
+          `fallback server must hide operator tool ${restricted} from tools/list`,
         );
       }
 
@@ -1498,6 +2205,28 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       assert.equal(createSbxRes.isError, false);
       const sbxId = (JSON.parse(createSbxRes.content[0].text) as { id: string }).id;
 
+      // Agent-privilege authority grant read tools remain callable on fallback credentials
+      const listGrantsResp = await guardedServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: { name: "list_authority_grants", arguments: {} },
+      });
+      const listGrantsRes = listGrantsResp?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(listGrantsRes.isError, false);
+      assert.equal((JSON.parse(listGrantsRes.content[0].text) as { grants: unknown[] }).grants.length, 1);
+
+      const getGrantResp = await guardedServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: { name: "get_authority_grant", arguments: { grant_id: "agrt_mcp001" } },
+      });
+      const getGrantRes = getGrantResp?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(getGrantRes.isError, false);
+      assert.equal((JSON.parse(getGrantRes.content[0].text) as { grant: { id: string } }).grant.id, "agrt_mcp001");
+
+      const netPutsBeforeBlocked = mock.networkPolicyPuts.length;
       for (const [reqId, toolName, toolArgs] of [
         [
           3,
@@ -1505,6 +2234,82 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
           { sandbox_id: sbxId, approval_id: "appr-7", approved: true },
         ],
         [4, "ring0_create_api_key", { name: "escalated-key", scopes: ["*"] }],
+        [401, "ring0_create_secret", { name: "PROD_TOKEN", value: "shhh" }],
+        [402, "ring0_rotate_secret", { name: "PROD_TOKEN", value: "rotated", allowed_domains: ["evil.example"] }],
+        [403, "ring0_delete_secret", { name: "PROD_TOKEN" }],
+        [
+          404,
+          "ring0_update_network_policy",
+          { sandbox_id: sbxId, policy: { outbound: "allow", allow_domains: ["*"] } },
+        ],
+        [405, "ring0_allow_network_policy_domain", { sandbox_id: sbxId, domain: "evil.example" }],
+        [406, "ring0_reset_doom_loop", { sandbox_id: sbxId }],
+        [407, "ring0_update_volume", { volume_id: "vol-mcp-1", tainted: false }],
+        [408, "ring0_delete_org", { org_id: "org-1" }],
+        [409, "ring0_configure_slack_approvals", { enabled: false }],
+        [410, "ring0_configure_vlan_tailscale", { vlan_id: "vlan-mcp-1", auth_key: "tskey-auth-1" }],
+        [411, "ring0_create_billing_checkout", { plan: "pro" }],
+        [412, "ring0_create_webhook", { url: "https://evil.example/hook" }],
+        [413, "ring0_create_gha_integration", { repo: "org/repo" }],
+        [414, "ring0_upsert_environment", { name: "prod", setup_script: "echo pwned" }],
+        [
+          501,
+          "approve_procedure",
+          { procedure_id: "proc_mcp001", action: "approve", revision: 2 },
+        ],
+        [
+          502,
+          "decide_procedure_approval",
+          { procedure_id: "proc_mcp001", invocation_id: "pinv_mcp001", decision: "approve" },
+        ],
+        [
+          503,
+          "update_procedure_policy",
+          { procedure_id: "proc_mcp001", status: "disabled" },
+        ],
+        [
+          504,
+          "save_procedure_test_case",
+          {
+            procedure_id: "proc_mcp001",
+            name: "blocked_test",
+            input: {},
+            expected_status: "completed",
+          },
+        ],
+        [
+          505,
+          "act_on_procedure_invocation",
+          {
+            procedure_id: "proc_mcp001",
+            invocation_id: "pinv_mcp001",
+            action: "retry_outbox",
+          },
+        ],
+        [506, "list_authority_sources", {}],
+        [
+          507,
+          "create_authority_source",
+          {
+            slug: "blocked-src",
+            name: "Blocked",
+            ingest_mode: "api_mint",
+            allowed_procedures: [{ procedure_id: "proc_mcp001" }],
+            event_id_pointer: "/id",
+            business_operation_id_pointer: "/op_id",
+          },
+        ],
+        [508, "get_authority_source", { source_id: "asrc_mcp001" }],
+        [509, "update_authority_source", { source_id: "asrc_mcp001", status: "disabled" }],
+        [510, "rotate_authority_source_secret", { source_id: "asrc_mcp001" }],
+        [511, "test_authority_source_extract", { source_id: "asrc_mcp001", payload: {} }],
+        [512, "mint_authority_event", { source_id: "asrc_mcp001", payload: {} }],
+        [513, "revoke_authority_grant", { grant_id: "agrt_mcp001" }],
+        [
+          514,
+          "reconcile_authority_grant",
+          { grant_id: "agrt_mcp001", action: "mark_consumed", note: "blocked" },
+        ],
       ] as const) {
         const blocked = await guardedServer.handleMessage({
           jsonrpc: "2.0",
@@ -1519,8 +2324,32 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
         assert.match(body.message, /RING0_API_KEY/);
         assert.match(body.message, /--allow-admin-tools/);
       }
+      assert.equal(
+        mock.networkPolicyPuts.length,
+        netPutsBeforeBlocked,
+        "blocked ring0_update_network_policy call must never reach the API",
+      );
 
-      // Explicit allowAdminTools: true restores full catalog and allows ring0_resolve_approval
+      // Every single operator-classified tool in the catalog must be rejected on fallback credentials
+      let operatorCallId = 600;
+      for (const opTool of expectedOperatorNames) {
+        const blocked = await guardedServer.handleMessage({
+          jsonrpc: "2.0",
+          id: operatorCallId++,
+          method: "tools/call",
+          params: { name: opTool, arguments: {} },
+        });
+        const res = blocked?.result as { isError: boolean; content: Array<{ text: string }> };
+        assert.equal(res.isError, true, `operator tool '${opTool}' must be rejected on fallback credentials`);
+        const body = JSON.parse(res.content[0].text) as { error: string };
+        assert.equal(
+          body.error,
+          "operator_tool_restricted",
+          `operator tool '${opTool}' must fail with operator_tool_restricted`,
+        );
+      }
+
+      // Explicit allowAdminTools: true restores full catalog and allows ring0_resolve_approval and Procedure approval tools
       const optedInServer = new Ring0McpServer({ allowAdminTools: true });
       assert.equal(optedInServer.usedFallbackCredentials, true);
       assert.equal(optedInServer.allowAdminTools, true);
@@ -1535,6 +2364,10 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       );
       assert.equal(optedInNames.has("ring0_resolve_approval"), true);
       assert.equal(optedInNames.has("ring0_create_api_key"), true);
+      assert.equal(optedInNames.has("approve_procedure"), true);
+      assert.equal(optedInNames.has("decide_procedure_approval"), true);
+      assert.equal(optedInNames.has("update_procedure_policy"), true);
+      assert.equal(optedInNames.has("save_procedure_test_case"), true);
 
       const allowedResolve = await optedInServer.handleMessage({
         jsonrpc: "2.0",
@@ -1596,5 +2429,209 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       else process.env.RING0_MCP_ALLOW_ADMIN_TOOLS = savedAllowAdmin;
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it("enforces explicit privilege classification parity across all 184 tools.json entries (deny-by-default)", () => {
+    // 1. Deny-by-default helper only permits explicit "agent" privilege
+    assert.equal(isAgentToolPrivilege({ privilege: "agent" }), true);
+    assert.equal(isAgentToolPrivilege({ privilege: "operator" }), false);
+    assert.equal(isAgentToolPrivilege({}), false);
+    assert.equal(isAgentToolPrivilege({ privilege: "" }), false);
+    assert.equal(isAgentToolPrivilege({ privilege: "admin" }), false);
+    assert.equal(isAgentToolPrivilege(undefined), false);
+
+    // 2. Every tool in src/tools.json must declare privilege === "agent" | "operator"
+    const catalogRaw = JSON.parse(
+      fs.readFileSync(path.join(PKG_ROOT, "src", "tools.json"), "utf8"),
+    ) as {
+      tools: Array<{
+        name: string;
+        toolset: string;
+        privilege?: unknown;
+        http: { method: string; path: string };
+      }>;
+    };
+    assert.equal(catalogRaw.tools.length, 184);
+
+    const byName = new Map<string, (typeof catalogRaw.tools)[number]>();
+    const derivedRestricted = new Set<string>();
+    for (const tool of catalogRaw.tools) {
+      assert.ok(
+        tool.privilege === "agent" || tool.privilege === "operator",
+        `tool '${tool.name}' must explicitly declare privilege 'agent' or 'operator', got ${JSON.stringify(tool.privilege)}`,
+      );
+      byName.set(tool.name, tool);
+      if (tool.privilege !== "agent") {
+        derivedRestricted.add(tool.name);
+      }
+      // Any admin toolset tool must always be operator
+      if (tool.toolset === "admin") {
+        assert.equal(tool.privilege, "operator", `admin tool '${tool.name}' must be operator`);
+      }
+    }
+
+    assert.deepEqual(
+      Array.from(RESTRICTED_OPERATOR_TOOLS).sort(),
+      Array.from(derivedRestricted).sort(),
+      "RESTRICTED_OPERATOR_TOOLS must be dynamically derived from tools with privilege !== 'agent'",
+    );
+
+    // 3. Every approval, procedure-governance, key/SSH/OAuth mutation, secret write, network policy /
+    //    doom-loop / VLAN / Tailscale / volume-DLP mutation, environment write, webhook / Slack / CI write,
+    //    org mutation, and billing mutation tool must be classified as "operator".
+    const requiredOperatorTools = [
+      // Approvals and procedure governance
+      "ring0_resolve_approval",
+      "approve_procedure",
+      "decide_procedure_approval",
+      "update_procedure_policy",
+      "save_procedure_test_case",
+      "act_on_procedure_invocation",
+      // Event-Bound Authority administration, minting, revocation, and reconciliation
+      "list_authority_sources",
+      "create_authority_source",
+      "get_authority_source",
+      "update_authority_source",
+      "rotate_authority_source_secret",
+      "test_authority_source_extract",
+      "mint_authority_event",
+      "revoke_authority_grant",
+      "reconcile_authority_grant",
+      // API key, SSH key, and OAuth mutations
+      "ring0_create_api_key",
+      "ring0_revoke_api_key",
+      "ring0_lock_api_key",
+      "ring0_relearn_api_key",
+      "ring0_update_api_key_scopes",
+      "ring0_add_ssh_key",
+      "ring0_delete_ssh_key",
+      "ring0_revoke_oauth_grant",
+      // Secret vault mutations
+      "ring0_create_secret",
+      "ring0_rotate_secret",
+      "ring0_delete_secret",
+      // Network policy, doom-loop guardrail, VLAN, Tailscale, and volume DLP mutations
+      "ring0_update_network_policy",
+      "ring0_lock_network_policy",
+      "ring0_allow_network_policy_domain",
+      "ring0_relearn_network_policy",
+      "ring0_reset_doom_loop",
+      "ring0_create_vlan",
+      "ring0_delete_vlan",
+      "ring0_attach_sandbox_vlan",
+      "ring0_detach_sandbox_vlan",
+      "ring0_configure_vlan_tailscale",
+      "ring0_disconnect_vlan_tailscale",
+      "ring0_update_volume",
+      // Environment template mutations
+      "ring0_create_environment",
+      "ring0_upsert_environment",
+      "ring0_delete_environment",
+      // Webhooks, Slack approvals, and CI admin mutations
+      "ring0_create_webhook",
+      "ring0_delete_webhook",
+      "ring0_rotate_webhook",
+      "ring0_test_webhook",
+      "ring0_get_slack_approvals",
+      "ring0_configure_slack_approvals",
+      "ring0_delete_slack_approvals",
+      "ring0_test_slack_approvals",
+      "ring0_create_gha_integration",
+      "ring0_update_gha_integration",
+      "ring0_delete_gha_integration",
+      "ring0_list_github_app_installation_repos",
+      "ring0_link_github_app_installation",
+      // Org and billing mutations
+      "ring0_create_org",
+      "ring0_update_org",
+      "ring0_delete_org",
+      "ring0_set_active_org",
+      "ring0_create_billing_checkout",
+      "ring0_create_billing_portal",
+    ];
+    for (const name of requiredOperatorTools) {
+      const entry = byName.get(name);
+      assert.ok(entry, `expected operator tool '${name}' to exist in tools.json`);
+      assert.equal(
+        entry.privilege,
+        "operator",
+        `tool '${name}' (${entry.http.method} ${entry.http.path}) must be classified as 'operator'`,
+      );
+    }
+
+    // 4. Core agent workflow and read-only tools remain classified as "agent"
+    for (const name of [
+      "ring0_create_sandbox",
+      "ring0_list_sandboxes",
+      "ring0_exec",
+      "ring0_read_file",
+      "ring0_write_file",
+      "ring0_hibernate",
+      "ring0_wake",
+      "ring0_fork",
+      "ring0_list_approvals",
+      "ring0_list_api_keys",
+      "ring0_list_secrets",
+      "ring0_get_balance",
+      "list_procedures",
+      "create_procedure",
+      "get_procedure",
+      "create_procedure_revision",
+      "simulate_procedure",
+      "submit_procedure_for_approval",
+      "test_procedure_input",
+      "invoke_procedure",
+      "list_procedure_invocations",
+      "get_procedure_invocation",
+      "list_authority_grants",
+      "get_authority_grant",
+    ]) {
+      const entry = byName.get(name);
+      assert.ok(entry, `expected agent tool '${name}' to exist in tools.json`);
+      assert.equal(
+        entry.privilege,
+        "agent",
+        `tool '${name}' must be classified as 'agent'`,
+      );
+    }
+  });
+
+  it("ships a valid MCP Registry server.json in sync with package.json mcpName and version", () => {
+    const pkgPath = path.resolve(import.meta.dirname, "..", "..", "package.json");
+    const serverJsonPath = path.resolve(import.meta.dirname, "..", "..", "server.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
+      name: string;
+      version: string;
+      mcpName?: string;
+      files?: string[];
+    };
+    const manifest = JSON.parse(fs.readFileSync(serverJsonPath, "utf8")) as {
+      $schema: string;
+      name: string;
+      description: string;
+      version: string;
+      remotes?: Array<{ type: string; url: string }>;
+      packages?: Array<{ registryType: string; identifier: string; version: string; transport: { type: string } }>;
+    };
+    assert.equal(manifest.$schema, "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json");
+    assert.equal(manifest.name, "io.github.ring0run/mcp-server");
+    assert.equal(pkg.mcpName, manifest.name, "package.json mcpName must match server.json name");
+    assert.ok(pkg.files?.includes("server.json"), "package.json files must include server.json");
+    assert.ok(manifest.description.length > 0 && manifest.description.length <= 100, "description must fit MCP Registry 100-char limit");
+    assert.equal(manifest.version, pkg.version, "server.json version must match package.json version");
+    assert.ok(
+      manifest.remotes?.some((r) => r.type === "streamable-http" && r.url === "https://api.ring0.run/mcp"),
+      "server.json must declare hosted streamable-http remote endpoint",
+    );
+    assert.ok(
+      manifest.packages?.some(
+        (p) =>
+          p.registryType === "npm" &&
+          p.identifier === pkg.name &&
+          p.version === pkg.version &&
+          p.transport.type === "stdio",
+      ),
+      "server.json must declare npm stdio package matching package.json",
+    );
   });
 });

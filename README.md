@@ -1,8 +1,8 @@
 # `@ring0/mcp-server`
 
-Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **159 tools** at 100% parity with the Control Plane REST API and official SDKs.
+Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **184 tools** at 100% parity with the Control Plane REST API and official SDKs.
 
-MCP access requires a subscribed organization. The `ring0_demo_info` tool returns the Console link and time limits. Demo sessions run only in the browser.
+MCP access requires a subscribed organization.
 
 ## Option 1: Hosted MCP Server with Browser OAuth 2.1 (Recommended)
 
@@ -44,9 +44,9 @@ Optionally narrow the exposed toolset list with `--toolsets` or `RING0_MCP_TOOLS
 RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files,runs,network
 ```
 
-## Full API Parity (159 Tools Across 18 Toolsets)
+## Full API Parity (184 Tools Across 19 Toolsets)
 
-Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 159-tool catalog:
+Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 184-tool catalog:
 
 | Toolset | Tools | Capabilities |
 | :--- | :---: | :--- |
@@ -61,13 +61,14 @@ Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `
 | `receipts` | 10 | Signed Ed25519 DSSE execution receipts, offline verification, JWKS discovery, and live crash debug artifacts/debug-fork |
 | `templates` | 6 | Custom sandbox templates, official catalog inspection, versioned builds, and per-org warm pool sizing |
 | `evals` | 4 | Batch eval and benchmark runs with bounded concurrency, VCR replay, LLM spend caps, and crash freezing |
+| `procedures` | 26 | Governed Go procedures with Event-Bound Authority, offline simulation, operator review and rollback, runtime policies, kill switches, idempotent invocation, human approvals, and signed receipts |
 | `config` | 5 | Reusable sandbox environment profiles |
 | `secrets` | 5 | Encrypted org secrets vault (write/rotate/delete/metadata; plaintext never returned) |
 | `access` | 11 | SSH keys, scoped and auto-scoping API keys, and connected OAuth MCP app grants |
 | `automation` | 9 | HMAC-signed lifecycle webhooks and one-tap Slack interactive approvals |
 | `orgs` | 5 | Multi-organization workspaces and active org switching |
 | `ci` | 11 | Ephemeral bare-metal GitHub Actions runners, jobs, and GitHub App installation linking |
-| `account` | 11 | Health, caller identity, console overview, billing balance, plans, demo information, checkout/portal links, nodes, audit logs, and WebSocket tickets |
+| `account` | 10 | Health, caller identity, console overview, billing balance, plans, checkout/portal links, nodes, audit logs, and WebSocket tickets |
 
 ## Using with AI Agents
 
