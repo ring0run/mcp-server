@@ -4732,7 +4732,7 @@
           },
           "allow_fork_prs": {
             "type": "boolean",
-            "description": "Allow runner dispatch for external fork pull requests or pull_request_target triggers (default: false; requires browser session or admin)."
+            "description": "Allow runner dispatch for external fork pull requests or public-repo pull_request_target triggers (default: false; requires browser session or admin)."
           }
         },
         "additionalProperties": false,
@@ -4859,7 +4859,7 @@
           },
           "allow_fork_prs": {
             "type": "boolean",
-            "description": "Allow runner dispatch for external fork pull requests or pull_request_target triggers (default: false; enabling requires browser session or admin)."
+            "description": "Allow runner dispatch for external fork pull requests or public-repo pull_request_target triggers (default: false; enabling requires browser session or admin)."
           },
           "webhook_secret": {
             "type": "string",
@@ -5227,7 +5227,7 @@
           },
           "allow_fork_prs": {
             "type": "boolean",
-            "description": "Allow runner dispatch for external fork pull requests or pull_request_target triggers (default: false; enabling requires browser session or admin)."
+            "description": "Allow runner dispatch for external fork pull requests or public-repo pull_request_target triggers (default: false; enabling requires browser session or admin)."
           }
         },
         "additionalProperties": false,
