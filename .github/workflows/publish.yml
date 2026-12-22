@@ -1,10 +1,16 @@
-name: Publish to npm
+name: Publish to npm and MCP Registry
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      registry_only:
+        description: "Skip npm publish and only publish server.json to the Official MCP Registry"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -12,6 +18,7 @@ permissions:
 
 jobs:
   publish:
+    if: github.event_name != 'workflow_dispatch' || inputs.registry_only != true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,3 +43,30 @@ jobs:
           else
             npm publish --access public
           fi
+
+  publish-mcp-registry:
+    needs: [publish]
+    if: always() && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install verified mcp-publisher
+        run: |
+          set -euo pipefail
+          URL="https://github.com/modelcontextprotocol/registry/releases/download/v1.8.41/mcp-publisher_linux_amd64.tar.gz"
+          EXPECTED_SHA="19c312e8ca959461cdcd66dd64439a0cbfba0ba0ad546faf9ab2b69d66955821"
+          curl -fsSL "$URL" -o "$RUNNER_TEMP/mcp-publisher.tar.gz"
+          printf '%s  %s\n' "$EXPECTED_SHA" "$RUNNER_TEMP/mcp-publisher.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP/bin"
+          chmod 0755 "$RUNNER_TEMP/bin/mcp-publisher"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/mcp-publisher" --version
+      - name: Authenticate via GitHub OIDC and publish server.json
+        run: |
+          set -euo pipefail
+          mcp-publisher login github-oidc
+          mcp-publisher publish --skip-existing --retry-timeout 5m server.json
