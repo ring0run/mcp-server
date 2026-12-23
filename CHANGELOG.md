@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1 (2026-12-23)
+
+
+### Bug Fixes
+
+* **gha:** allow same-repo private pull_request_target, fence displaced runner exec, and persist blocked status (#81) (482163b)
+* **ssh,api,edge,cli:** inject & propagate org SSH keys and add CLI SSH preflight/diagnostics (#83) (04da611)
+
 ## 0.9.0 (2026-12-22)
 
 
