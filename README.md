@@ -1,6 +1,6 @@
 # `@ring0/mcp-server`
 
-Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **212 tools** at 100% parity with the Control Plane REST API and official SDKs.
+Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **215 tools** at 100% parity with the Control Plane REST API and official SDKs.
 
 MCP access requires a subscribed organization.
 
@@ -46,9 +46,9 @@ RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files
 RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --sandbox sbx-demo
 ```
 
-## Full API Parity (212 Tools Across 19 Toolsets)
+## Full API Parity (215 Tools Across 19 Toolsets)
 
-Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 212-tool catalog:
+Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 215-tool catalog:
 
 | Toolset | Tools | Capabilities |
 | :--- | :---: | :--- |
@@ -66,7 +66,7 @@ Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `
 | `procedures` | 26 | Governed Go procedures with Event-Bound Authority, offline simulation, operator review and rollback, runtime policies, kill switches, idempotent invocation, human approvals, and signed receipts |
 | `config` | 5 | Reusable sandbox environment profiles |
 | `secrets` | 5 | Encrypted org secrets vault (write/rotate/delete/metadata; plaintext never returned) |
-| `access` | 13 | SSH keys, scoped/sandbox-pinned/auto-scoping API keys with self-introspection and monotonic attenuation, and connected OAuth MCP app grants |
+| `access` | 16 | SSH keys, scoped/sandbox-pinned/auto-scoping API keys with grace-period rotation, reversible disable/enable, per-key usage telemetry, self-introspection, monotonic attenuation, and connected OAuth MCP app grants |
 | `automation` | 13 | HMAC-signed lifecycle webhooks, one-tap Slack interactive approvals, and org OpenTelemetry OTLP/HTTP trace export |
 | `orgs` | 5 | Multi-organization workspaces and active org switching |
 | `ci` | 13 | Ephemeral bare-metal GitHub Actions runners, jobs, secret-free Safe YOLO CI job debug sandboxes, right-sizing advice, and GitHub App installation linking |

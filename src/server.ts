@@ -1,7 +1,7 @@
 /**
  * @ring0/mcp-server: MCP JSON-RPC 2.0 stdio server for ring0.run (zero third-party dependencies).
  *
- * Drives all 212 tools directly from the canonical `tools.json` manifest so local stdio
+ * Drives all 215 tools directly from the canonical `tools.json` manifest so local stdio
  * and hosted Streamable HTTP (`https://api.ring0.run/mcp`) stay at 100% API parity.
  */
 
@@ -300,6 +300,7 @@ const SENSITIVE_OUTPUT_KEYS: ReadonlySet<string> = new Set([
 const TOKEN_MINTING_TOOLS: ReadonlySet<string> = new Set([
   "ring0_create_api_key",
   "ring0_attenuate_api_key",
+  "ring0_rotate_api_key",
   "ring0_create_preview_token",
   "ring0_set_preview_ports",
   "ring0_mint_sandbox_oidc_token",

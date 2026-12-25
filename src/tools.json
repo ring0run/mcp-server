@@ -209,6 +209,10 @@
             "type": "integer",
             "description": "Optional advance warning lead time in seconds before hard_ttl_secs or idle_hibernate_secs triggers a pre-TTL webhook (0 disables; omitted defaults to 300 when threshold >= 600)."
           },
+          "sleep_ttl_secs": {
+            "type": "integer",
+            "description": "Optional opt-in auto-delete retention timer in seconds while hibernated (60 to 31536000; 0 or omitted keeps hibernated sandboxes indefinitely)."
+          },
           "labels": {
             "type": "object",
             "additionalProperties": {
@@ -304,6 +308,10 @@
           "ttl_warning_secs": {
             "type": "integer",
             "description": "Optional advance warning lead time in seconds before hard_ttl_secs or idle_hibernate_secs triggers a webhook."
+          },
+          "sleep_ttl_secs": {
+            "type": "integer",
+            "description": "Optional opt-in auto-delete retention timer in seconds while hibernated (60 to 31536000; 0 or omitted keeps hibernated sandboxes indefinitely)."
           },
           "env_vars": {
             "type": "object",
@@ -595,6 +603,10 @@
             "type": "integer",
             "description": "Updated advance warning lead time in seconds before hard_ttl_secs or idle_hibernate_secs (0 disables)."
           },
+          "sleep_ttl_secs": {
+            "type": "integer",
+            "description": "Updated opt-in auto-delete retention timer in seconds while hibernated (0 clears to indefinite; 60 to 31536000)."
+          },
           "labels": {
             "type": "object",
             "additionalProperties": {
@@ -725,6 +737,10 @@
           "archive": {
             "type": "boolean",
             "description": "Also archive the compressed RAM and disk snapshot to off-host object storage."
+          },
+          "sleep_ttl_secs": {
+            "type": "integer",
+            "description": "Optional opt-in auto-delete retention timer in seconds while hibernated (0 clears to indefinite; 60 to 31536000)."
           }
         },
         "additionalProperties": false,
@@ -1050,6 +1066,10 @@
           "ephemeral": {
             "type": "boolean",
             "description": "Enable zero-retention ephemeral mode for the forked child (default: false; omitting or setting false promotes an ephemeral sandbox into a persistent fork)."
+          },
+          "sleep_ttl_secs": {
+            "type": "integer",
+            "description": "Optional auto-delete retention timer in seconds while hibernated (0 clears to indefinite; omit to inherit from source)."
           },
           "labels": {
             "type": "object",
@@ -5269,6 +5289,130 @@
               "type": "string"
             },
             "description": "Scopes to remove."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "api_key_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_update_api_key",
+      "toolset": "access",
+      "privilege": "operator",
+      "description": "Reversibly disable or re-enable an API key (and its attenuated children) or update its display name.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "PATCH",
+        "path": "/api-keys/{id}",
+        "pathParams": {
+          "id": "api_key_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "api_key_id": {
+            "type": "string",
+            "description": "API key ID."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Set false to immediately pause the key and its attenuated children, or true to restore access."
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional updated display name for the API key."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "api_key_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_rotate_api_key",
+      "toolset": "access",
+      "privilege": "operator",
+      "description": "Rotate an API key secret in place with a configurable overlap grace window (default 86400s, up to 604800s; 0 cuts over immediately). Returns the new plaintext secret once.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/api-keys/{id}/rotate",
+        "pathParams": {
+          "id": "api_key_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "api_key_id": {
+            "type": "string",
+            "description": "API key ID to rotate."
+          },
+          "grace_period_secs": {
+            "type": "integer",
+            "description": "Overlap window in seconds during which the previous secret remains valid (0 = immediate cutover, up to 604800; default 86400)."
+          },
+          "expires_in_days": {
+            "type": "integer",
+            "description": "Optional updated expiration in days from now (preserves existing expiration if omitted)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "api_key_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_get_api_key_usage",
+      "toolset": "access",
+      "privilege": "agent",
+      "description": "Get per-API-key request counts, grace-period previous secret cutover traffic, observed scopes, and recent audit action summary.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/api-keys/{id}/usage",
+        "pathParams": {
+          "id": "api_key_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "api_key_id": {
+            "type": "string",
+            "description": "API key ID."
           }
         },
         "additionalProperties": false,
