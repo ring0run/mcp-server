@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.10.0 (2026-12-25)
+
+
+### Features
+
+* **release:** Product Radar Waves 1-3 + Vercel DeepSec Opus 5.6 remediation (#117) (98d4de7)
+
 ## 0.9.1 (2026-12-23)
 
 

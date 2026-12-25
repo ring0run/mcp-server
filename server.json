@@ -8,7 +8,7 @@
     "url": "https://github.com/ring0run/mcp-server",
     "source": "github"
   },
-  "version": "0.9.1",
+  "version": "0.10.0",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
     {
       "registryType": "npm",
       "identifier": "@ring0/mcp-server",
-      "version": "0.9.1",
+      "version": "0.10.0",
       "transport": {
         "type": "stdio"
       },
