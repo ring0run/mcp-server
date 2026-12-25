@@ -8,11 +8,16 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CORE_TOOLSET_TOOLS,
   IMPLEMENTED_HTTP_SPEC_KEYS,
+  RESTRICTED_DERIVED_VM_POLICY_ARGS,
   RESTRICTED_OPERATOR_TOOLS,
   Ring0McpServer,
+  TOOL_DEFAULT_TIMEOUT_MS,
   isAgentToolPrivilege,
   readLocalCredentialsFallback,
+  resolveToolTimeoutMs,
+  scrubMcpOutputValue,
   validatePathSegment,
 } from "../src/server.js";
 
@@ -98,12 +103,125 @@ function startMockApi(): Promise<MockApi> {
         return;
       }
 
+      const namedMatch = pathname.match(/^\/api\/v1\/sandboxes\/named\/([^/]+)$/);
+      if (namedMatch) {
+        const slug = decodeURIComponent(namedMatch[1]);
+        const existing = Array.from(sandboxes.values()).find((s) => s.external_id === slug);
+        if (method === "GET") {
+          if (!existing) {
+            send(404, { error: "not_found", message: `named sandbox '${slug}' not found` });
+            return;
+          }
+          send(200, existing);
+          return;
+        }
+        if (method === "PUT") {
+          if (existing) {
+            let woken = false;
+            let wakeMs: number | null = null;
+            if (existing.state === "hibernated" && body.auto_wake !== false) {
+              existing.state = "running";
+              existing.generation = (existing.generation ?? 1) + 1;
+              woken = true;
+              wakeMs = 312;
+            }
+            send(200, { sandbox: existing, created: false, woken, wake_ms: wakeMs });
+            return;
+          }
+          const id = `sbx-mcp-${seq++}`;
+          const sbx = {
+            id,
+            name: body.name ?? slug,
+            external_id: slug,
+            size: body.size ?? "default",
+            region: body.region ?? "us-east",
+            state: "running",
+            nested_kvm: Boolean(body.nested_kvm),
+            generation: 1,
+            node_id: "node-us-east-1",
+            guest_ip: "198.51.100.5",
+            ssh_command: `ring0 ssh ${id}`,
+            preview_base_url: `https://on.ring0.run/s/${id}`,
+            idle_hibernate_secs: body.idle_hibernate_secs ?? 0,
+            hard_ttl_secs: body.hard_ttl_secs ?? 86400,
+            ttl_warning_secs: body.ttl_warning_secs ?? null,
+            last_state_change_unix: 1700000000,
+            created_at: "2026-01-01T00:00:00Z",
+          };
+          sandboxes.set(id, sbx);
+          send(201, { sandbox: sbx, created: true, woken: false, wake_ms: null });
+          return;
+        }
+      }
+
+      if (pathname === "/api/v1/observability/otel") {
+        if (method === "GET") {
+          send(200, {
+            org_id: "org-1",
+            configured: true,
+            enabled: true,
+            endpoint_url: "https://otlp.example.com/v1/traces",
+            header_names: ["x-api-key"],
+            headers_preview: { "x-api-key": "••••1234" },
+            auth_secret_ref: "OTEL_TOKEN",
+            include_events: ["sandbox.lifecycle", "exec", "dlp.block"],
+            updated_at: "2026-12-24T00:00:00Z",
+          });
+          return;
+        }
+        if (method === "PUT") {
+          const headerKeys = body.headers ? Object.keys(body.headers) : [];
+          send(200, {
+            org_id: "org-1",
+            configured: true,
+            enabled: body.enabled ?? true,
+            endpoint_url: body.endpoint_url ?? "",
+            header_names: headerKeys,
+            headers_preview: Object.fromEntries(headerKeys.map((k: string) => [k, "••••"])),
+            auth_secret_ref: body.auth_secret_ref ?? null,
+            include_events: body.include_events ?? ["sandbox.lifecycle", "exec"],
+            updated_at: "2026-12-24T00:00:00Z",
+          });
+          return;
+        }
+        if (method === "DELETE") {
+          send(200, { deleted: true });
+          return;
+        }
+      }
+
+      if (method === "POST" && pathname === "/api/v1/observability/otel/test") {
+        send(200, {
+          delivered: true,
+          http_status: 200,
+          latency_ms: 19,
+          endpoint_url: "https://otlp.example.com/v1/traces",
+          trace_id: "0123456789abcdef0123456789abcdef",
+          span_id: "0123456789abcdef",
+          error: null,
+        });
+        return;
+      }
+
       const match = pathname.match(/^\/api\/v1\/sandboxes\/([^/]+)(?:\/(.*))?$/);
       if (match) {
         const [, id, rest = ""] = match;
         const sbx = sandboxes.get(id);
         if (!sbx) {
           send(404, { error: "not_found", message: `sandbox '${id}' not found` });
+          return;
+        }
+
+        if (method === "GET" && rest === "right-sizing") {
+          send(200, {
+            target_kind: "sandbox",
+            target_id: id,
+            range: new URL(reqUrl, "http://127.0.0.1").searchParams.get("range") ?? "24h",
+            recommendation: "downsize",
+            current_size: sbx.size,
+            recommended_size: "small",
+            estimated_monthly_savings_usd: 26.28,
+          });
           return;
         }
 
@@ -170,6 +288,18 @@ function startMockApi(): Promise<MockApi> {
           return;
         }
 
+        if (method === "POST" && rest === "preview-token") {
+          const port = Number(body.port ?? 3000);
+          send(201, {
+            token: "r0_preview_tok_12345",
+            sandbox_id: id,
+            port,
+            expires_at_unix: 1700003600,
+            url: `https://${port}-${id}.on.ring0.run?token=r0_preview_tok_12345`,
+          });
+          return;
+        }
+
         if (method === "GET" && rest === "runs/run-mcp-1") {
           send(200, {
             run_id: "run-mcp-1",
@@ -228,6 +358,30 @@ function startMockApi(): Promise<MockApi> {
           return;
         }
 
+        if (method === "POST" && rest === "runs/run-mcp-1/wait") {
+          const parsedUrl = new URL(reqUrl, "http://127.0.0.1");
+          const timeoutSecs = Number(parsedUrl.searchParams.get("timeout_secs") ?? "30");
+          send(200, {
+            run_id: "run-mcp-1",
+            sandbox_id: id,
+            cmd: "npm test",
+            cwd: "/workspace",
+            state: "exited",
+            exit_code: 0,
+            started_at_unix: 1700000000,
+            finished_at_unix: 1700000001,
+            duration_ms: 14,
+            total_bytes: 12,
+            retained_from_offset: 0,
+            truncated: false,
+            error: "",
+            output_retention_bytes: 16777216,
+            output_retention_secs: 86400,
+            waited_timeout_secs: timeoutSecs,
+          });
+          return;
+        }
+
         if (method === "POST" && rest === "runs/run-mcp-1/cancel") {
           send(200, {
             run_id: "run-mcp-1",
@@ -271,7 +425,11 @@ function startMockApi(): Promise<MockApi> {
         }
 
         if (method === "POST" && rest === "desktop/input") {
-          send(200, { duration_ms: 7 });
+          send(200, {
+            duration_ms: 7,
+            held_buttons: body.action === "mouse_down" ? [body.button ?? 1] : [],
+            held_keys: body.action === "key_down" ? [body.key] : [],
+          });
           return;
         }
 
@@ -412,6 +570,76 @@ function startMockApi(): Promise<MockApi> {
 
       if (method === "GET" && pathname === "/api/v1/billing/balance") {
         send(200, { credits_remaining_usd: 42.5, plan_tier: "pro" });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/billing/usage") {
+        const parsedUrl = new URL(reqUrl, "http://127.0.0.1");
+        const groupBy = parsedUrl.searchParams.get("group_by") ?? "sandbox";
+        const label = parsedUrl.searchParams.get("label");
+        send(200, {
+          org_id: "org_default",
+          from: "2026-11-24T00:00:00Z",
+          to: "2026-12-24T00:00:00Z",
+          from_unix: 1795400000,
+          to_unix: 1798000000,
+          group_by: groupBy,
+          retention_days: 90,
+          sandbox_count: 1,
+          active_sandbox_count: 0,
+          deleted_sandbox_count: 1,
+          total_running_secs: 600,
+          total_compute_cost_nanodollars: 12000000,
+          total_compute_cost_usd: 0.012,
+          total_llm_spend_microdollars: 250000,
+          total_llm_cost_usd: 0.25,
+          total_cost_usd: 0.262,
+          groups: [
+            {
+              key: label ? label.split(":")[1] ?? "ml" : "ml",
+              sandbox_count: 1,
+              active_sandbox_count: 0,
+              deleted_sandbox_count: 1,
+              running_secs: 600,
+              compute_cost_nanodollars: 12000000,
+              compute_cost_usd: 0.012,
+              llm_spend_microdollars: 250000,
+              llm_cost_usd: 0.25,
+              total_cost_usd: 0.262,
+            },
+          ],
+          top_spenders: [],
+          available_label_keys: ["team"],
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/billing/usage/sandboxes/sbx-del-1") {
+        send(200, {
+          sandbox_id: "sbx-del-1",
+          org_id: "org_default",
+          sandbox_name: "eval-worker",
+          size: "default",
+          region: "us-east",
+          state: "destroyed",
+          deleted: true,
+          labels: { team: "ml" },
+          created_at: "2026-12-24T00:00:00Z",
+          destroyed_at: "2026-12-24T00:10:00Z",
+          updated_at: "2026-12-24T00:10:00Z",
+          running_secs: 600,
+          compute_cost_nanodollars: 12000000,
+          compute_cost_usd: 0.012,
+          llm_spend_microdollars: 250000,
+          llm_cost_usd: 0.25,
+          total_cost_usd: 0.262,
+          llm_input_tokens: 1000,
+          llm_output_tokens: 500,
+          llm_cache_read_tokens: 0,
+          llm_requests: 3,
+          llm_spend_by_model_usd: { "claude-sonnet-4-5": 0.25 },
+          retention_days: 90,
+        });
         return;
       }
 
@@ -908,6 +1136,35 @@ function startMockApi(): Promise<MockApi> {
         return;
       }
 
+      if (method === "POST" && pathname === "/api/v1/integrations/github-actions/jobs/ghj_mcp1/debug") {
+        send(201, {
+          sandbox: { id: "sbx-ci-dbg-mcp", size: body.size ?? "small", state: "running" },
+          sandboxes: [{ id: "sbx-ci-dbg-mcp", size: body.size ?? "small", state: "running" }],
+          job_id: "ghj_mcp1",
+          github_job_id: 901,
+          repo_full_name: "acme/app",
+          size: body.size ?? "small",
+          ttl_secs: body.ttl_secs ?? 14400,
+          race_count: body.race_count ?? 1,
+          secret_free: true,
+          debug_metadata_path: "/root/.ring0-ci-debug.json",
+          repro_script_path: "/root/ring0-ci-repro.sh",
+        });
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/v1/integrations/github-actions/jobs/ghj_mcp1/right-sizing") {
+        send(200, {
+          target_kind: "gha_job",
+          target_id: "ghj_mcp1",
+          recommendation: "upsize",
+          current_size: "small",
+          recommended_size: "default",
+          gha_label_hint: "runs-on: [self-hosted, ring0, ring0-default]",
+        });
+        return;
+      }
+
       send(404, { error: "not_found", message: `unhandled ${method} ${pathname}` });
     });
   });
@@ -1004,7 +1261,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 184 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 212 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -1025,15 +1282,18 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 184, `expected 184 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 212, `expected 212 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [
       "ring0_create_sandbox",
+      "ring0_get_or_create_named_sandbox",
+      "ring0_get_named_sandbox",
       "ring0_list_sandboxes",
       "ring0_exec",
       "ring0_start_run",
       "ring0_get_run",
+      "ring0_wait_run",
       "ring0_read_run_output",
       "ring0_cancel_run",
       "ring0_read_file",
@@ -1075,6 +1335,10 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_configure_slack_approvals",
       "ring0_delete_slack_approvals",
       "ring0_test_slack_approvals",
+      "ring0_get_otel_config",
+      "ring0_set_otel_config",
+      "ring0_delete_otel_config",
+      "ring0_test_otel_config",
       "ring0_list_templates",
       "ring0_create_template",
       "ring0_get_template",
@@ -1086,6 +1350,15 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_disconnect_vlan_tailscale",
       "ring0_update_volume",
       "ring0_resize_sandbox",
+      "ring0_sandbox_right_sizing",
+      "ring0_debug_gha_job",
+      "ring0_gha_job_right_sizing",
+      "ring0_get_or_create_named_sandbox",
+      "ring0_get_named_sandbox",
+      "ring0_get_otel_config",
+      "ring0_set_otel_config",
+      "ring0_delete_otel_config",
+      "ring0_test_otel_config",
       "list_procedures",
       "create_procedure",
       "get_procedure",
@@ -1134,6 +1407,11 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.equal("max_llm_spend_usd" in createTool.inputSchema.properties, true);
     assert.equal("rewind_buffer_size" in createTool.inputSchema.properties, true);
     assert.equal("auto_checkpoint_on_exec" in createTool.inputSchema.properties, true);
+    assert.equal("pre_hibernate_grace_secs" in createTool.inputSchema.properties, true);
+    assert.equal("pre_delete_grace_secs" in createTool.inputSchema.properties, true);
+    assert.equal("external_id" in createTool.inputSchema.properties, true);
+    assert.equal("on_conflict" in createTool.inputSchema.properties, true);
+    assert.equal("ttl_warning_secs" in createTool.inputSchema.properties, true);
 
     const forkTool = listedTools.find((t) => t.name === "ring0_fork");
     assert.ok(forkTool);
@@ -1158,6 +1436,8 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.ok(startRunTool);
     assert.equal("freeze_on_failure" in startRunTool.inputSchema.properties, true);
     assert.equal("freeze_ttl_hours" in startRunTool.inputSchema.properties, true);
+    assert.equal("callback_url" in startRunTool.inputSchema.properties, true);
+    assert.equal("callback_secret" in startRunTool.inputSchema.properties, true);
 
     const resizeTool = listedTools.find((t) => t.name === "ring0_resize_sandbox");
     assert.ok(resizeTool);
@@ -1245,10 +1525,78 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
 
     const inputResp = await mcp.sendRequest(101, "tools/call", {
       name: "ring0_desktop_input",
-      arguments: { sandbox_id: created.id, action: "mouse_click", x: 120, y: 240, button: 1 },
+      arguments: {
+        sandbox_id: created.id,
+        action: "mouse_click",
+        x: 120,
+        y: 240,
+        button: 1,
+        count: 2,
+        modifiers: ["ctrl", "shift"],
+      },
     });
     assert.equal(inputResp.result.isError, false);
     assert.equal(JSON.parse(inputResp.result.content[0].text as string).duration_ms, 7);
+
+    const dragResp = await mcp.sendRequest(1011, "tools/call", {
+      name: "ring0_desktop_input",
+      arguments: {
+        sandbox_id: created.id,
+        action: "mouse_drag",
+        x: 100,
+        y: 200,
+        end_x: 400,
+        end_y: 500,
+        button: 1,
+        steps: 12,
+        modifiers: ["shift"],
+      },
+    });
+    assert.equal(dragResp.result.isError, false);
+
+    const mdownResp = await mcp.sendRequest(1012, "tools/call", {
+      name: "ring0_desktop_input",
+      arguments: { sandbox_id: created.id, action: "mouse_down", button: 3 },
+    });
+    assert.equal(mdownResp.result.isError, false);
+    assert.deepEqual(
+      JSON.parse(mdownResp.result.content[0].text as string).held_buttons,
+      [3],
+    );
+
+    const kdownResp = await mcp.sendRequest(1013, "tools/call", {
+      name: "ring0_desktop_input",
+      arguments: { sandbox_id: created.id, action: "key_down", key: "Shift_L", target: "browser" },
+    });
+    assert.equal(kdownResp.result.isError, false);
+    assert.deepEqual(
+      JSON.parse(kdownResp.result.content[0].text as string).held_keys,
+      ["Shift_L"],
+    );
+
+    const hscrollResp = await mcp.sendRequest(1014, "tools/call", {
+      name: "ring0_desktop_input",
+      arguments: { sandbox_id: created.id, action: "scroll", x: 300, y: 200, delta_x: -4 },
+    });
+    assert.equal(hscrollResp.result.isError, false);
+
+    const badDragResp = await mcp.sendRequest(1015, "tools/call", {
+      name: "ring0_desktop_input",
+      arguments: { sandbox_id: created.id, action: "mouse_drag", x: 10, y: 20 },
+    });
+    assert.equal(badDragResp.result.isError, true);
+
+    const badScrollResp = await mcp.sendRequest(1016, "tools/call", {
+      name: "ring0_desktop_input",
+      arguments: { sandbox_id: created.id, action: "scroll", x: 10, y: 20 },
+    });
+    assert.equal(badScrollResp.result.isError, true);
+
+    const badMouseDownResp = await mcp.sendRequest(1017, "tools/call", {
+      name: "ring0_desktop_input",
+      arguments: { sandbox_id: created.id, action: "mouse_down", x: 10 },
+    });
+    assert.equal(badMouseDownResp.result.isError, true);
 
     const writeResp = await mcp.sendRequest(102, "tools/call", {
       name: "ring0_write_file",
@@ -1282,6 +1630,15 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     });
     assert.equal(runGetResp.result.isError, false);
     assert.equal(JSON.parse(runGetResp.result.content[0].text as string).exit_code, 0);
+
+    const runWaitResp = await mcp.sendRequest(1051, "tools/call", {
+      name: "ring0_wait_run",
+      arguments: { sandbox_id: created.id, run_id: "run-mcp-1", timeout_secs: 15 },
+    });
+    assert.equal(runWaitResp.result.isError, false);
+    const runWaitBody = JSON.parse(runWaitResp.result.content[0].text as string);
+    assert.equal(runWaitBody.state, "exited");
+    assert.equal(runWaitBody.waited_timeout_secs, 15);
 
     const runOutResp = await mcp.sendRequest(106, "tools/call", {
       name: "ring0_read_run_output",
@@ -1371,6 +1728,24 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     });
     assert.equal(balResp.result.isError, false);
     assert.equal(JSON.parse(balResp.result.content[0].text as string).plan_tier, "pro");
+
+    const usageResp = await mcp.sendRequest(18, "tools/call", {
+      name: "ring0_billing_usage",
+      arguments: { group_by: "label:team", label: "team:ml" },
+    });
+    assert.equal(usageResp.result.isError, false);
+    const usageJson = JSON.parse(usageResp.result.content[0].text as string);
+    assert.equal(usageJson.group_by, "label:team");
+    assert.equal(usageJson.deleted_sandbox_count, 1);
+
+    const sbxUsageResp = await mcp.sendRequest(19, "tools/call", {
+      name: "ring0_sandbox_usage",
+      arguments: { sandbox_id: "sbx-del-1" },
+    });
+    assert.equal(sbxUsageResp.result.isError, false);
+    const sbxUsageJson = JSON.parse(sbxUsageResp.result.content[0].text as string);
+    assert.equal(sbxUsageJson.deleted, true);
+    assert.equal(sbxUsageJson.labels.team, "ml");
 
     const unknownResp = await mcp.sendRequest(14, "unknown/method", {});
     assert.equal(unknownResp.error.code, -32601);
@@ -1469,6 +1844,49 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       purge: true,
     });
     assert.equal(purgedRace.purged, true);
+
+    // Named Sandboxes (2) + Org OTLP/HTTP Export (4)
+    const namedCreated = await callOk(321, "ring0_get_or_create_named_sandbox", {
+      name: "pr-42-agent",
+      size: "small",
+      auto_wake: true,
+      ttl_warning_secs: 300,
+    });
+    assert.equal(namedCreated.created, true);
+    assert.equal(namedCreated.woken, false);
+    assert.equal(namedCreated.sandbox.external_id, "pr-42-agent");
+
+    const namedReused = await callOk(322, "ring0_get_or_create_named_sandbox", {
+      name: "pr-42-agent",
+      auto_wake: true,
+    });
+    assert.equal(namedReused.created, false);
+    assert.equal(namedReused.sandbox.id, namedCreated.sandbox.id);
+
+    const namedFetched = await callOk(323, "ring0_get_named_sandbox", {
+      name: "pr-42-agent",
+    });
+    assert.equal(namedFetched.id, namedCreated.sandbox.id);
+
+    const otelSet = await callOk(324, "ring0_set_otel_config", {
+      enabled: true,
+      endpoint_url: "https://otlp.example.com/v1/traces",
+      headers: { "x-api-key": "secret-val" },
+      auth_secret_ref: "OTEL_TOKEN",
+      include_events: ["sandbox.lifecycle", "exec", "dlp.block"],
+    });
+    assert.equal(otelSet.configured, true);
+    assert.equal(otelSet.auth_secret_ref, "OTEL_TOKEN");
+
+    const otelGet = await callOk(325, "ring0_get_otel_config", {});
+    assert.equal(otelGet.enabled, true);
+
+    const otelTest = await callOk(326, "ring0_test_otel_config", {});
+    assert.equal(otelTest.delivered, true);
+    assert.equal(otelTest.http_status, 200);
+
+    const otelDel = await callOk(327, "ring0_delete_otel_config", {});
+    assert.equal(otelDel.deleted, true);
   });
 
   it("executes all 15 Procedures MCP tools end-to-end", async () => {
@@ -1736,6 +2154,39 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       grant_id: "agrt_mcp001",
     });
     assert.equal(authInv.grant_id_echo, "agrt_mcp001");
+  });
+
+  it("executes ring0_debug_gha_job, ring0_sandbox_right_sizing, and ring0_gha_job_right_sizing end-to-end", async () => {
+    const callOk = async (id: number, name: string, args: Record<string, unknown>) => {
+      const resp = await mcp.sendRequest(id, "tools/call", { name, arguments: args });
+      assert.equal(resp.result.isError, false, `${name} failed: ${JSON.stringify(resp.result)}`);
+      return JSON.parse(resp.result.content[0].text);
+    };
+
+    const dbg = await callOk(470, "ring0_debug_gha_job", {
+      job_id: "ghj_mcp1",
+      size: "small",
+      ttl_secs: 3600,
+      include_snapshot: true,
+    });
+    assert.equal(dbg.sandbox.id, "sbx-ci-dbg-mcp");
+    assert.equal(dbg.secret_free, true);
+    assert.equal(dbg.debug_metadata_path, "/root/.ring0-ci-debug.json");
+
+    const created = await callOk(469, "ring0_create_sandbox", { name: "rs-mcp", size: "default" });
+    const sbxRs = await callOk(471, "ring0_sandbox_right_sizing", {
+      sandbox_id: created.id,
+      range: "7d",
+    });
+    assert.equal(sbxRs.recommendation, "downsize");
+    assert.equal(sbxRs.recommended_size, "small");
+    assert.equal(sbxRs.range, "7d");
+
+    const jobRs = await callOk(472, "ring0_gha_job_right_sizing", {
+      job_id: "ghj_mcp1",
+    });
+    assert.equal(jobRs.recommendation, "upsize");
+    assert.equal(jobRs.recommended_size, "default");
   });
 
   it("unwraps bodyRootArg for ring0_update_network_policy and validates all tools.json http spec keys", async () => {
@@ -2431,7 +2882,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     }
   });
 
-  it("enforces explicit privilege classification parity across all 184 tools.json entries (deny-by-default)", () => {
+  it("enforces explicit privilege classification parity across all 212 tools.json entries (deny-by-default)", () => {
     // 1. Deny-by-default helper only permits explicit "agent" privilege
     assert.equal(isAgentToolPrivilege({ privilege: "agent" }), true);
     assert.equal(isAgentToolPrivilege({ privilege: "operator" }), false);
@@ -2451,7 +2902,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
         http: { method: string; path: string };
       }>;
     };
-    assert.equal(catalogRaw.tools.length, 184);
+    assert.equal(catalogRaw.tools.length, 212);
 
     const byName = new Map<string, (typeof catalogRaw.tools)[number]>();
     const derivedRestricted = new Set<string>();
@@ -2499,6 +2950,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "reconcile_authority_grant",
       // API key, SSH key, and OAuth mutations
       "ring0_create_api_key",
+      "ring0_attenuate_api_key",
       "ring0_revoke_api_key",
       "ring0_lock_api_key",
       "ring0_relearn_api_key",
@@ -2506,15 +2958,21 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_add_ssh_key",
       "ring0_delete_ssh_key",
       "ring0_revoke_oauth_grant",
+      "ring0_list_oidc_trust_bindings",
+      "ring0_create_oidc_trust_binding",
+      "ring0_delete_oidc_trust_binding",
       // Secret vault mutations
       "ring0_create_secret",
       "ring0_rotate_secret",
       "ring0_delete_secret",
-      // Network policy, doom-loop guardrail, VLAN, Tailscale, and volume DLP mutations
+      // Network policy, preview port auth, doom-loop guardrail, VLAN, Tailscale, and volume DLP mutations
+      "ring0_set_preview_ports",
+      "ring0_delete_preview_port",
       "ring0_update_network_policy",
       "ring0_lock_network_policy",
       "ring0_allow_network_policy_domain",
       "ring0_relearn_network_policy",
+      "ring0_test_upstream_proxy",
       "ring0_reset_doom_loop",
       "ring0_create_vlan",
       "ring0_delete_vlan",
@@ -2536,6 +2994,10 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_configure_slack_approvals",
       "ring0_delete_slack_approvals",
       "ring0_test_slack_approvals",
+      "ring0_get_otel_config",
+      "ring0_set_otel_config",
+      "ring0_delete_otel_config",
+      "ring0_test_otel_config",
       "ring0_create_gha_integration",
       "ring0_update_gha_integration",
       "ring0_delete_gha_integration",
@@ -2562,6 +3024,8 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     // 4. Core agent workflow and read-only tools remain classified as "agent"
     for (const name of [
       "ring0_create_sandbox",
+      "ring0_get_or_create_named_sandbox",
+      "ring0_get_named_sandbox",
       "ring0_list_sandboxes",
       "ring0_exec",
       "ring0_read_file",
@@ -2571,8 +3035,14 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_fork",
       "ring0_list_approvals",
       "ring0_list_api_keys",
+      "ring0_api_key_self",
+      "ring0_list_preview_ports",
       "ring0_list_secrets",
+      "ring0_mint_sandbox_oidc_token",
+      "ring0_get_oidc_jwks",
       "ring0_get_balance",
+      "ring0_billing_usage",
+      "ring0_sandbox_usage",
       "list_procedures",
       "create_procedure",
       "get_procedure",
@@ -2585,6 +3055,9 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "get_procedure_invocation",
       "list_authority_grants",
       "get_authority_grant",
+      "ring0_sandbox_right_sizing",
+      "ring0_debug_gha_job",
+      "ring0_gha_job_right_sizing",
     ]) {
       const entry = byName.get(name);
       assert.ok(entry, `expected agent tool '${name}' to exist in tools.json`);
@@ -2633,5 +3106,449 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       ),
       "server.json must declare npm stdio package matching package.json",
     );
+  });
+
+  it("supports --sandbox / sandbox pinning, core toolset preset, safety hints, and [redacted] output scrubbing", async () => {
+    // 1. Verify safety hints and secrets schema in tools.json
+    const fullServer = new Ring0McpServer({ apiUrl: mock.baseUrl, apiKey: VALID_KEY });
+    const fullList = (await fullServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "hints-1",
+      method: "tools/list",
+    })) as { result: { tools: Array<{ name: string; annotations?: Record<string, boolean>; inputSchema?: { properties?: Record<string, unknown>; required?: string[] } }> } };
+    const byName = new Map(fullList.result.tools.map((t) => [t.name, t]));
+    assert.equal(byName.get("ring0_create_sandbox")?.annotations?.destructiveHint, true);
+    assert.equal(byName.get("ring0_create_sandbox")?.annotations?.openWorldHint, true);
+    assert.ok(byName.get("ring0_create_sandbox")?.inputSchema?.properties?.secrets);
+    assert.equal(byName.get("ring0_write_file")?.annotations?.destructiveHint, true);
+    assert.equal(byName.get("ring0_create_preview_token")?.annotations?.openWorldHint, true);
+
+    // 2. Core toolset preset exposes crisp 16-tool workflow set and blocks out-of-preset tools
+    const coreServer = new Ring0McpServer({
+      apiUrl: mock.baseUrl,
+      apiKey: VALID_KEY,
+      toolsets: ["core"],
+    });
+    const coreList = (await coreServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "core-list",
+      method: "tools/list",
+    })) as { result: { tools: Array<{ name: string }> } };
+    assert.equal(coreList.result.tools.length, CORE_TOOLSET_TOOLS.size);
+    const coreNames = new Set(coreList.result.tools.map((t) => t.name));
+    assert.ok(coreNames.has("ring0_create_sandbox"));
+    assert.ok(coreNames.has("ring0_exec"));
+    assert.ok(coreNames.has("ring0_read_run_output"));
+    assert.ok(coreNames.has("ring0_list_approvals"));
+    assert.ok(coreNames.has("ring0_list_secrets"));
+    assert.ok(!coreNames.has("ring0_create_api_key"));
+    const coreBlocked = (await coreServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "core-block",
+      method: "tools/call",
+      params: { name: "ring0_list_api_keys", arguments: {} },
+    })) as { error?: { code: number; message: string } };
+    assert.equal(coreBlocked.error?.code, -32602);
+
+    // 3. Single-sandbox pinning filters tools/list, makes sandbox_id optional, auto-injects it,
+    //    and fails closed (-32602) on mismatched sandbox_id or out-of-scope tools.
+    const createdResp = (await fullServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "pin-create",
+      method: "tools/call",
+      params: { name: "ring0_create_sandbox", arguments: { name: "pin-target" } },
+    })) as { result: { content: Array<{ text: string }> } };
+    const createdSbx = JSON.parse(createdResp.result.content[0].text) as { id: string };
+
+    const pinnedServer = new Ring0McpServer({
+      apiUrl: mock.baseUrl,
+      apiKey: VALID_KEY,
+      sandbox: createdSbx.id,
+    });
+    const pinList = (await pinnedServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "pin-list",
+      method: "tools/list",
+    })) as { result: { tools: Array<{ name: string; inputSchema: { required?: string[] } }> } };
+    const pinNames = new Set(pinList.result.tools.map((t) => t.name));
+    assert.ok(pinNames.has("ring0_exec"));
+    assert.ok(pinNames.has("ring0_read_file"));
+    assert.ok(pinNames.has("ring0_write_file"));
+    assert.ok(pinNames.has("ring0_create_preview_token"));
+    assert.ok(pinNames.has("ring0_rewind_sandbox"));
+    assert.ok(pinNames.has("ring0_get_keep_awake"));
+    assert.ok(pinNames.has("ring0_set_keep_awake"));
+    assert.ok(pinNames.has("ring0_release_keep_awake"));
+    assert.ok(pinNames.has("ring0_get_sandbox_timeline"));
+    assert.ok(pinNames.has("ring0_wait_run"));
+    assert.ok(pinNames.has("ring0_sandbox_right_sizing"));
+    assert.ok(pinNames.has("ring0_list_preview_ports"));
+    assert.ok(pinNames.has("ring0_sandbox_usage"));
+    assert.ok(pinNames.has("ring0_mint_sandbox_oidc_token"));
+    assert.ok(!pinNames.has("ring0_create_sandbox"));
+    assert.ok(!pinNames.has("ring0_get_or_create_named_sandbox"));
+    assert.ok(!pinNames.has("ring0_get_named_sandbox"));
+    assert.ok(!pinNames.has("ring0_destroy_sandbox"));
+    assert.ok(!pinNames.has("ring0_fork"));
+    assert.ok(!pinNames.has("ring0_list_api_keys"));
+    assert.ok(!pinNames.has("ring0_attenuate_api_key"));
+    assert.ok(!pinNames.has("ring0_update_network_policy"));
+    assert.ok(!pinNames.has("ring0_set_preview_ports"));
+    assert.ok(!pinNames.has("ring0_test_upstream_proxy"));
+    assert.ok(!pinNames.has("ring0_get_otel_config"));
+    assert.ok(!pinNames.has("ring0_debug_gha_job"));
+    assert.ok(!pinNames.has("ring0_gha_job_right_sizing"));
+    assert.ok(!pinNames.has("ring0_billing_usage"));
+    assert.ok(!pinNames.has("ring0_list_oidc_trust_bindings"));
+    assert.ok(!pinNames.has("ring0_docs_ask"));
+    const execDef = pinList.result.tools.find((t) => t.name === "ring0_exec");
+    assert.ok(!execDef?.inputSchema.required?.includes("sandbox_id"));
+    const keepAwakeDef = pinList.result.tools.find((t) => t.name === "ring0_set_keep_awake");
+    assert.ok(!keepAwakeDef?.inputSchema.required?.includes("sandbox_id"));
+    const timelineDef = pinList.result.tools.find((t) => t.name === "ring0_get_sandbox_timeline");
+    assert.ok(!timelineDef?.inputSchema.required?.includes("sandbox_id"));
+
+    // Auto-injects pinned sandbox_id when omitted.
+    const pinExecOk = (await pinnedServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "pin-exec-ok",
+      method: "tools/call",
+      params: { name: "ring0_exec", arguments: { cmd: "echo ok" } },
+    })) as { result?: { isError: boolean; content: Array<{ text: string }> }; error?: unknown };
+    assert.equal(pinExecOk.error, undefined);
+    assert.equal(pinExecOk.result?.isError, false);
+
+    // Rejects mismatched sandbox_id with -32602.
+    const pinMismatch = (await pinnedServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "pin-mismatch",
+      method: "tools/call",
+      params: {
+        name: "ring0_exec",
+        arguments: { sandbox_id: "sbx-other-999", cmd: "echo escape" },
+      },
+    })) as { error?: { code: number; message: string } };
+    assert.equal(pinMismatch.error?.code, -32602);
+    assert.match(pinMismatch.error?.message ?? "", new RegExp(createdSbx.id));
+
+    // Rejects out-of-scope org/fleet tool with -32602.
+    const pinOutOfScope = (await pinnedServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "pin-oos",
+      method: "tools/call",
+      params: { name: "ring0_create_sandbox", arguments: {} },
+    })) as { error?: { code: number; message: string } };
+    assert.equal(pinOutOfScope.error?.code, -32602);
+
+    // Rejects rewind fork_name branching when pinned.
+    const pinRewindFork = (await pinnedServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "pin-rewind-fork",
+      method: "tools/call",
+      params: { name: "ring0_rewind_sandbox", arguments: { steps: 1, fork_name: "escape-branch" } },
+    })) as { error?: { code: number; message: string } };
+    assert.equal(pinRewindFork.error?.code, -32602);
+
+    // 4. Verify [redacted] scrubbing on bearer token + sensitive keys while preserving minting tools.
+    const scrubbed = scrubMcpOutputValue(
+      {
+        stdout: `bearer leaked ${VALID_KEY} here`,
+        headers: {
+          Authorization: "Bearer sk-upstream",
+          Cookie: "sid=123",
+          "Set-Cookie": "sid=456",
+          "X-Keep": "ok",
+        },
+        nested: {
+          jwt: "eyJ.a.b",
+          dsn: "postgres://u:p@h/db",
+          otp: "111222",
+          totp: "333444",
+          password: "secret-password",
+          private_key: "PEM-KEY",
+        },
+      },
+      VALID_KEY,
+      true,
+    ) as Record<string, any>;
+    assert.equal(scrubbed.stdout, "bearer leaked [redacted] here");
+    assert.equal(scrubbed.headers.Authorization, "[redacted]");
+    assert.equal(scrubbed.headers.Cookie, "[redacted]");
+    assert.equal(scrubbed.headers["Set-Cookie"], "[redacted]");
+    assert.equal(scrubbed.headers["X-Keep"], "ok");
+    assert.equal(scrubbed.nested.jwt, "[redacted]");
+    assert.equal(scrubbed.nested.dsn, "[redacted]");
+    assert.equal(scrubbed.nested.otp, "[redacted]");
+    assert.equal(scrubbed.nested.totp, "[redacted]");
+    assert.equal(scrubbed.nested.password, "[redacted]");
+    assert.equal(scrubbed.nested.private_key, "[redacted]");
+
+    // Intentional token-minting tool preserves newly minted preview token cleanly.
+    const previewRes = (await pinnedServer.handleMessage({
+      jsonrpc: "2.0",
+      id: "pin-preview",
+      method: "tools/call",
+      params: { name: "ring0_create_preview_token", arguments: { port: 3000 } },
+    })) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(previewRes.result.isError, false);
+    const previewPayload = JSON.parse(previewRes.result.content[0].text) as Record<string, unknown>;
+    assert.ok(previewPayload.token && previewPayload.token !== "[redacted]");
+  });
+
+  it("exposes ephemeral boolean input on ring0_create_sandbox and ring0_fork", () => {
+    const raw = JSON.parse(
+      fs.readFileSync(path.join(PKG_ROOT, "src", "tools.json"), "utf8"),
+    ) as {
+      tools: Array<{
+        name: string;
+        inputSchema?: { properties?: Record<string, { type?: string }> };
+      }>;
+    };
+    const createTool = raw.tools.find((t) => t.name === "ring0_create_sandbox");
+    const forkTool = raw.tools.find((t) => t.name === "ring0_fork");
+    assert.equal(createTool?.inputSchema?.properties?.ephemeral?.type, "boolean");
+    assert.equal(forkTool?.inputSchema?.properties?.ephemeral?.type, "boolean");
+  });
+
+  it("strips and rejects network_policy overrides on derived-VM and snapshot tools under ambient CLI credentials", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ring0-mcp-derived-policy-"));
+    const credPath = path.join(tmpDir, "credentials.json");
+    fs.writeFileSync(
+      credPath,
+      JSON.stringify({
+        version: 1,
+        profiles: {
+          [mock.baseUrl]: { api_key: VALID_KEY },
+        },
+      }),
+    );
+
+    const prevConfigDir = process.env.RING0_CONFIG_DIR;
+    const prevApiKey = process.env.RING0_API_KEY;
+    const prevApiUrl = process.env.RING0_API_URL;
+    const prevAllowAdmin = process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+    try {
+      process.env.RING0_CONFIG_DIR = tmpDir;
+      process.env.RING0_API_KEY = "";
+      process.env.RING0_API_URL = "";
+      delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+
+      const guarded = new Ring0McpServer({});
+      assert.equal(guarded.usedFallbackCredentials, true);
+      assert.equal(guarded.allowAdminTools, false);
+
+      // 1. Advertised schemas in tools/list omit restricted policy args
+      const listResp = await guarded.handleMessage({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+        params: {},
+      });
+      const listed = (
+        listResp?.result as {
+          tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }>;
+        }
+      ).tools;
+      for (const [toolName, blockedArgs] of Object.entries(RESTRICTED_DERIVED_VM_POLICY_ARGS)) {
+        const def = listed.find((t) => t.name === toolName);
+        assert.ok(def, `agent tool ${toolName} must remain listed`);
+        for (const arg of blockedArgs) {
+          assert.equal(
+            arg in def.inputSchema.properties,
+            false,
+            `${toolName} must omit '${arg}' from advertised schema under ambient CLI credentials`,
+          );
+        }
+      }
+
+      const createdResp = await guarded.handleMessage({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "ring0_create_sandbox", arguments: { name: "locked-parent" } },
+      });
+      const createdRes = createdResp?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(createdRes.isError, false);
+      const sbxId = (JSON.parse(createdRes.content[0].text) as { id: string }).id;
+
+      // 2. Policy override attempts on derived-VM and snapshot tools are rejected
+      for (const [reqId, toolName, toolArgs] of [
+        [
+          10,
+          "ring0_fork",
+          { sandbox_id: sbxId, name: "escape-fork", network_policy: { outbound: "open" } },
+        ],
+        [
+          11,
+          "ring0_start_race",
+          { sandbox_id: sbxId, count: 2, network_policy: { outbound: "open" } },
+        ],
+        [
+          12,
+          "ring0_start_race",
+          { sandbox_id: sbxId, count: 2, budgets: [] },
+        ],
+        [
+          13,
+          "ring0_rewind_sandbox",
+          { sandbox_id: sbxId, fork_name: "escape-branch", network_policy: { outbound: "open" } },
+        ],
+        [
+          14,
+          "ring0_debug_fork_receipt",
+          { receipt_id: "rcpt-1", network_policy: { outbound: "open" } },
+        ],
+        [
+          15,
+          "ring0_debug_gha_job",
+          { job_id: "ghj_mcp1", network_policy: { outbound: "open" } },
+        ],
+        [
+          16,
+          "ring0_create_sandbox",
+          { name: "snap-escape", from_snapshot: "snap-1", network_policy: { outbound: "open" } },
+        ],
+        [
+          17,
+          "ring0_get_or_create_named_sandbox",
+          { name: "snap-named-escape", from_snapshot: "snap-1", network_policy: { outbound: "open" } },
+        ],
+        [
+          18,
+          "ring0_create_eval",
+          { name: "snap-eval", tasks: [], from_snapshot: "snap-1", network_policy: { outbound: "open" } },
+        ],
+      ] as const) {
+        const resp = await guarded.handleMessage({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name: toolName, arguments: toolArgs },
+        });
+        const res = resp?.result as { isError: boolean; content: Array<{ text: string }> };
+        assert.equal(res.isError, true, `${toolName} with policy override must be rejected`);
+        const parsed = JSON.parse(res.content[0].text) as { error: string; argument?: string };
+        assert.equal(parsed.error, "operator_tool_restricted");
+        assert.ok(parsed.argument);
+      }
+
+      // 3. Forking WITHOUT network_policy still works and inherits parent policy
+      const cleanForkResp = await guarded.handleMessage({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: { name: "ring0_fork", arguments: { sandbox_id: sbxId, name: "safe-child" } },
+      });
+      const cleanForkRes = cleanForkResp?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(cleanForkRes.isError, false);
+      assert.equal((JSON.parse(cleanForkRes.content[0].text) as { name: string }).name, "safe-child");
+
+      // 4. Opting in with allowAdminTools: true restores network_policy on ring0_fork
+      const adminServer = new Ring0McpServer({ allowAdminTools: true });
+      const adminForkDef = adminServer.activeTools.find((t) => t.name === "ring0_fork");
+      assert.equal("network_policy" in (adminForkDef?.inputSchema.properties ?? {}), true);
+    } finally {
+      if (prevConfigDir === undefined) delete process.env.RING0_CONFIG_DIR;
+      else process.env.RING0_CONFIG_DIR = prevConfigDir;
+      if (prevApiKey === undefined) delete process.env.RING0_API_KEY;
+      else process.env.RING0_API_KEY = prevApiKey;
+      if (prevApiUrl === undefined) delete process.env.RING0_API_URL;
+      else process.env.RING0_API_URL = prevApiUrl;
+      if (prevAllowAdmin === undefined) delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+      else process.env.RING0_MCP_ALLOW_ADMIN_TOOLS = prevAllowAdmin;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("applies SDK-aligned long-running timeouts and disables timeout for sse_collect when timeout_secs is omitted", async () => {
+    assert.equal(
+      resolveToolTimeoutMs({ name: "ring0_create_sandbox", http: { responseMode: "json" } }, {}, 60_000),
+      120_000,
+    );
+    assert.equal(
+      resolveToolTimeoutMs({ name: "ring0_create_snapshot", http: { responseMode: "json" } }, {}, 60_000),
+      300_000,
+    );
+    assert.equal(
+      resolveToolTimeoutMs({ name: "ring0_start_race", http: { responseMode: "json" } }, {}, 60_000),
+      180_000,
+    );
+    assert.equal(
+      resolveToolTimeoutMs({ name: "ring0_exec", http: { responseMode: "json" } }, {}, 60_000),
+      75_000,
+    );
+    assert.equal(
+      resolveToolTimeoutMs(
+        { name: "ring0_exec", http: { responseMode: "json" } },
+        { timeout_secs: 300 },
+        60_000,
+      ),
+      315_000,
+    );
+    assert.equal(
+      resolveToolTimeoutMs({ name: "ring0_prompt_sandbox", http: { responseMode: "sse_collect" } }, {}, 60_000),
+      0,
+    );
+    assert.equal(
+      resolveToolTimeoutMs(
+        { name: "ring0_prompt_sandbox", http: { responseMode: "sse_collect" } },
+        { timeout_secs: 90 },
+        60_000,
+      ),
+      105_000,
+    );
+    assert.ok(TOOL_DEFAULT_TIMEOUT_MS.ring0_build_template >= 240_000);
+    assert.ok(TOOL_DEFAULT_TIMEOUT_MS.ring0_create_eval >= 180_000);
+
+    // End-to-end spy verifying Ring0McpServer passes the computed timeoutMs to client.rawRequest
+    const recordedTimeouts: Array<{ path: string; timeoutMs: number | undefined }> = [];
+    const fakeClient = {
+      apiUrl: "https://api.ring0.test",
+      apiKey: VALID_KEY,
+      timeoutMs: 60_000,
+      rawRequest: async (_method: string, apiPath: string, opts?: { timeoutMs?: number }) => {
+        recordedTimeouts.push({ path: apiPath, timeoutMs: opts?.timeoutMs });
+        if (apiPath.endsWith("/prompt")) {
+          return new Response('event: message\ndata: {"text":"hi"}\n\n', {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return { ok: true, id: "sbx-timeout-1" };
+      },
+    } as any;
+
+    const server = new Ring0McpServer({ client: fakeClient });
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "ring0_create_sandbox", arguments: { name: "long-create" } },
+    });
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "ring0_exec", arguments: { sandbox_id: "sbx-1", cmd: "sleep 1" } },
+    });
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "ring0_create_snapshot", arguments: { sandbox_id: "sbx-1" } },
+    });
+    await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "ring0_prompt_sandbox", arguments: { sandbox_id: "sbx-1", prompt: "hello" } },
+    });
+
+    assert.deepEqual(recordedTimeouts, [
+      { path: "/sandboxes", timeoutMs: 120_000 },
+      { path: "/sandboxes/sbx-1/commands", timeoutMs: 75_000 },
+      { path: "/sandboxes/sbx-1/snapshots", timeoutMs: 300_000 },
+      { path: "/sandboxes/sbx-1/prompt", timeoutMs: 0 },
+    ]);
   });
 });

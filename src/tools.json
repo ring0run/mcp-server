@@ -5,12 +5,12 @@
       "name": "ring0_create_sandbox",
       "toolset": "sandboxes",
       "privilege": "agent",
-      "description": "Create a new ring0.run Ubuntu microVM sandbox with optional size tier, template, environment, VLAN, volumes, opt-in /dev/kvm, env vars, LLM spend cap, and Safe YOLO network policy.",
+      "description": "Create a new ring0.run Ubuntu microVM sandbox with optional size tier, template, environment, VLAN, volumes, org vault secrets, opt-in /dev/kvm, env vars, LLM spend cap, and Safe YOLO network policy.",
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
-        "openWorldHint": false
+        "openWorldHint": true
       },
       "http": {
         "method": "POST",
@@ -78,6 +78,14 @@
               "destroy"
             ]
           },
+          "pre_hibernate_grace_secs": {
+            "type": "integer",
+            "description": "Optional pre-hibernate SIGUSR2 grace window in seconds (0 to 300; exits early if /run/ring0/hibernate-ready appears)."
+          },
+          "pre_delete_grace_secs": {
+            "type": "integer",
+            "description": "Optional pre-delete SIGTERM grace window in seconds (0 to 300) before teardown."
+          },
           "idempotency_key": {
             "type": "string",
             "description": "Optional caller-generated Idempotency-Key (24h retention) so retries return the original sandbox."
@@ -88,6 +96,40 @@
               "type": "string"
             },
             "description": "Environment variables injected at boot."
+          },
+          "secrets": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "name"
+                  ],
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "env": {
+                      "type": "string"
+                    },
+                    "header": {
+                      "type": "string"
+                    },
+                    "domains": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "description": "Optional org vault secrets to attach server-side at boot (secret name string or {name, env?, header?, domains?}). Mints random 256-bit guest placeholders, injects env vars, and binds host-RAM egress rules."
           },
           "secret_files": {
             "type": "array",
@@ -109,11 +151,23 @@
           },
           "network_policy": {
             "type": "object",
-            "description": "Host-enforced Safe YOLO egress/ingress policy (outbound, allow_domains, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals, and git_rules, postgres_rules, ssh_rules, redis_rules, mysql_rules, mongo_rules, kafka_rules)."
+            "description": "Host-enforced Safe YOLO egress/ingress policy (outbound, allow_domains, ordered l7_rules, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals with optional inject_in_json_body, upstream_proxy, and git_rules, postgres_rules, ssh_rules, redis_rules, mysql_rules, mongo_rules, kafka_rules)."
           },
           "max_llm_spend_usd": {
             "type": "number",
             "description": "Optional host-enforced USD spend cap across LLM API traffic for this sandbox."
+          },
+          "max_compute_cost_usd": {
+            "type": "number",
+            "description": "Optional standalone cumulative compute spend cap in USD for this sandbox."
+          },
+          "compute_cost_action": {
+            "type": "string",
+            "description": "Action when max_compute_cost_usd is reached (default: hibernate).",
+            "enum": [
+              "hibernate",
+              "stop"
+            ]
           },
           "vlan": {
             "type": "string",
@@ -133,8 +187,216 @@
           "auto_checkpoint_on_exec": {
             "type": "boolean",
             "description": "Automatically capture a checkpoint before exec/run when rewind_buffer_size > 0."
+          },
+          "ephemeral": {
+            "type": "boolean",
+            "description": "Enable zero-retention ephemeral mode: auto-destroys cleanly on stop or idle timeout, skips persistent off-node hibernation archival and stored-sandbox quotas, and rejects manual persistent snapshots."
+          },
+          "external_id": {
+            "type": "string",
+            "description": "Optional per-org unique sandbox slug ([a-zA-Z0-9._-]{1,64}) for race-free idempotent lookup and creation."
+          },
+          "on_conflict": {
+            "type": "string",
+            "description": "Conflict policy when external_id already exists (error, return_existing, wake_or_return).",
+            "enum": [
+              "error",
+              "return_existing",
+              "wake_or_return"
+            ]
+          },
+          "ttl_warning_secs": {
+            "type": "integer",
+            "description": "Optional advance warning lead time in seconds before hard_ttl_secs or idle_hibernate_secs triggers a pre-TTL webhook (0 disables; omitted defaults to 300 when threshold >= 600)."
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional indexed key-value labels (up to 32 entries) for filtering and cost attribution."
           }
         },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_get_or_create_named_sandbox",
+      "toolset": "sandboxes",
+      "privilege": "agent",
+      "description": "Atomically get, hot-wake, or create a per-org unique named sandbox by slug ([a-zA-Z0-9._-]{1,64}). Returns the sandbox alongside created, woken, and wake_ms flags.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "PUT",
+        "path": "/sandboxes/named/{name}",
+        "pathParams": {
+          "name": "name"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Unique per-org sandbox slug ([a-zA-Z0-9._-]{1,64})."
+          },
+          "auto_wake": {
+            "type": "boolean",
+            "description": "Hot-wake an existing hibernated sandbox automatically (default: true)."
+          },
+          "size": {
+            "type": "string",
+            "description": "Compute size tier (micro, small, default, large, xlarge).",
+            "enum": [
+              "micro",
+              "small",
+              "default",
+              "large",
+              "xlarge"
+            ]
+          },
+          "nested_kvm": {
+            "type": "boolean",
+            "description": "Expose /dev/kvm inside the VM."
+          },
+          "from_snapshot": {
+            "type": "string",
+            "description": "Optional source snapshot ID to clone disk from."
+          },
+          "template": {
+            "type": "string",
+            "description": "Optional custom or official template reference."
+          },
+          "environment": {
+            "type": "string",
+            "description": "Optional saved environment profile name."
+          },
+          "third_party": {
+            "type": "boolean",
+            "description": "Mark sandbox as running untrusted third-party code."
+          },
+          "idle_hibernate_secs": {
+            "type": "integer",
+            "description": "Auto-hibernate idle timeout in seconds (0 disables)."
+          },
+          "hard_ttl_secs": {
+            "type": "integer",
+            "description": "Longest continuous run in seconds before TTL enforcement (0 disables)."
+          },
+          "ttl_action": {
+            "type": "string",
+            "description": "Action when hard_ttl_secs expires.",
+            "enum": [
+              "stop",
+              "hibernate",
+              "destroy"
+            ]
+          },
+          "ttl_warning_secs": {
+            "type": "integer",
+            "description": "Optional advance warning lead time in seconds before hard_ttl_secs or idle_hibernate_secs triggers a webhook."
+          },
+          "env_vars": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Environment variables injected at boot."
+          },
+          "secret_files": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Optional secret files written into the guest at boot."
+          },
+          "setup_script": {
+            "type": "string",
+            "description": "Optional shell script executed once after boot."
+          },
+          "ssh_authorized_keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "SSH public keys authorized for root."
+          },
+          "network_policy": {
+            "type": "object",
+            "description": "Optional Safe YOLO egress/ingress network policy."
+          },
+          "max_llm_spend_usd": {
+            "type": "number",
+            "description": "Optional host-enforced USD spend cap across LLM API traffic."
+          },
+          "vlan": {
+            "type": "string",
+            "description": "Optional VLAN ID or slug."
+          },
+          "volumes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "Optional CoW volume mounts."
+          },
+          "rewind_buffer_size": {
+            "type": "integer",
+            "description": "Optional circular rewind checkpoint ring size (0 disabled, max 16)."
+          },
+          "auto_checkpoint_on_exec": {
+            "type": "boolean",
+            "description": "Automatically capture a checkpoint before exec/run."
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_get_named_sandbox",
+      "toolset": "sandboxes",
+      "privilege": "agent",
+      "description": "Look up an active or hibernated sandbox in the current organization by its unique name slug.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/sandboxes/named/{name}",
+        "pathParams": {
+          "name": "name"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Unique per-org sandbox slug ([a-zA-Z0-9._-]{1,64})."
+          }
+        },
+        "required": [
+          "name"
+        ],
         "additionalProperties": false
       }
     },
@@ -142,7 +404,7 @@
       "name": "ring0_list_sandboxes",
       "toolset": "sandboxes",
       "privilege": "agent",
-      "description": "List ring0.run sandboxes in the active organization with states, preview URLs, sizes, and nodes. Supports optional filtering by state, size, or name substring and limit/offset pagination.",
+      "description": "List ring0.run sandboxes in the active organization with states, preview URLs, sizes, labels, and nodes. Supports optional filtering by state, size, name substring, or label and limit/offset pagination.",
       "annotations": {
         "readOnlyHint": true,
         "destructiveHint": false,
@@ -157,6 +419,9 @@
           "state": "state",
           "size": "size",
           "name": "name",
+          "label": "label",
+          "label_key": "label_key",
+          "label_value": "label_value",
           "limit": "limit",
           "offset": "offset"
         },
@@ -192,6 +457,18 @@
           "name": {
             "type": "string",
             "description": "Optional case-insensitive substring filter matched against sandbox name (max 128 chars)."
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional exact label filter formatted as key:value."
+          },
+          "label_key": {
+            "type": "string",
+            "description": "Optional label key filter (matches sandboxes carrying this key, or exact value when paired with label_value)."
+          },
+          "label_value": {
+            "type": "string",
+            "description": "Optional label value filter paired with label_key."
           },
           "limit": {
             "type": "integer",
@@ -245,7 +522,7 @@
       "name": "ring0_update_sandbox",
       "toolset": "sandboxes",
       "privilege": "agent",
-      "description": "Update mutable metadata and lifecycle settings on a sandbox (name, idle_hibernate_secs, hard_ttl_secs, ttl_action).",
+      "description": "Update mutable metadata and lifecycle settings on a sandbox (name, idle_hibernate_secs, hard_ttl_secs, ttl_action, pre_hibernate_grace_secs, pre_delete_grace_secs).",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -290,6 +567,40 @@
               "hibernate",
               "destroy"
             ]
+          },
+          "max_compute_cost_usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Updated standalone cumulative compute spend cap in USD (pass null to clear)."
+          },
+          "compute_cost_action": {
+            "type": "string",
+            "description": "Action when max_compute_cost_usd is reached.",
+            "enum": [
+              "hibernate",
+              "stop"
+            ]
+          },
+          "pre_hibernate_grace_secs": {
+            "type": "integer",
+            "description": "Updated pre-hibernate SIGUSR2 grace window in seconds (0 to 300)."
+          },
+          "pre_delete_grace_secs": {
+            "type": "integer",
+            "description": "Updated pre-delete SIGTERM grace window in seconds (0 to 300)."
+          },
+          "ttl_warning_secs": {
+            "type": "integer",
+            "description": "Updated advance warning lead time in seconds before hard_ttl_secs or idle_hibernate_secs (0 disables)."
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Replaces the sandbox key-value labels when provided (pass {} to clear)."
           }
         },
         "additionalProperties": false,
@@ -459,6 +770,180 @@
               "crash_rollback",
               "live_fork"
             ]
+          },
+          "reboot": {
+            "type": "boolean",
+            "description": "When true, bypasses saved memory and performs a clean disk-only cold boot preserving persisted files."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_get_keep_awake",
+      "toolset": "sandboxes",
+      "privilege": "agent",
+      "description": "Get the active renewable keep-awake lease status and remaining seconds for a sandbox.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/sandboxes/{id}/keep-awake",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_set_keep_awake",
+      "toolset": "sandboxes",
+      "privilege": "agent",
+      "description": "Acquire or renew a temporary keep-awake lease (60 to 86400 seconds) so idle auto-hibernation is skipped without changing idle_hibernate_secs.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/sandboxes/{id}/keep-awake",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "duration_secs": {
+            "type": "integer",
+            "description": "Lease duration in seconds (60 to 86400)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id",
+          "duration_secs"
+        ]
+      }
+    },
+    {
+      "name": "ring0_release_keep_awake",
+      "toolset": "sandboxes",
+      "privilege": "agent",
+      "description": "Release an active keep-awake lease early so normal idle auto-hibernation resumes.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/sandboxes/{id}/keep-awake",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_get_sandbox_timeline",
+      "toolset": "sandboxes",
+      "privilege": "agent",
+      "description": "Get paginated historical lifecycle events (created, woken, hibernated, stopped, resized, forked, destroyed, keep_awake_set, spend_cap_triggered) and termination reason for a sandbox.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/sandboxes/{id}/timeline",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {
+          "since": "since",
+          "until": "until",
+          "limit": "limit",
+          "cursor": "cursor"
+        },
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "since": {
+            "type": "integer",
+            "description": "Optional lower bound timestamp (Unix seconds, inclusive)."
+          },
+          "until": {
+            "type": "integer",
+            "description": "Optional upper bound timestamp (Unix seconds, inclusive)."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of timeline events to return (1 to 500, default 50)."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Optional pagination cursor returned by a previous page."
           }
         },
         "additionalProperties": false,
@@ -561,6 +1046,17 @@
           "from_checkpoint_id": {
             "type": "string",
             "description": "Optional checkpoint ID on the source sandbox to branch from."
+          },
+          "ephemeral": {
+            "type": "boolean",
+            "description": "Enable zero-retention ephemeral mode for the forked child (default: false; omitting or setting false promotes an ephemeral sandbox into a persistent fork)."
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional key-value label overrides merged onto inherited source sandbox labels."
           }
         },
         "additionalProperties": false,
@@ -657,6 +1153,53 @@
       }
     },
     {
+      "name": "ring0_sandbox_right_sizing",
+      "toolset": "sandboxes",
+      "privilege": "agent",
+      "description": "Get actionable CPU and RAM right-sizing telemetry advice, estimated hourly and monthly savings, and resize guidance for a sandbox.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/sandboxes/{id}/right-sizing",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {
+          "range": "range"
+        },
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "range": {
+            "type": "string",
+            "description": "Telemetry lookback window (1h, 24h, or 7d; default 24h).",
+            "enum": [
+              "1h",
+              "24h",
+              "7d"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
       "name": "ring0_create_preview_token",
       "toolset": "sandboxes",
       "privilege": "agent",
@@ -665,7 +1208,7 @@
         "readOnlyHint": false,
         "destructiveHint": false,
         "idempotentHint": false,
-        "openWorldHint": false
+        "openWorldHint": true
       },
       "http": {
         "method": "POST",
@@ -697,6 +1240,177 @@
         "additionalProperties": false,
         "required": [
           "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_list_preview_ports",
+      "toolset": "sandboxes",
+      "privilege": "agent",
+      "description": "List configured per-port inbound preview authentication policies (private, password, key, or public_webhook) on a sandbox.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/sandboxes/{id}/preview-ports",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_set_preview_ports",
+      "toolset": "sandboxes",
+      "privilege": "operator",
+      "description": "Configure per-port inbound preview authentication policies (private, password, key, or public_webhook with optional HMAC-SHA256 verification) on a sandbox.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "http": {
+        "method": "PUT",
+        "path": "/sandboxes/{id}/preview-ports",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "ports": {
+            "type": "array",
+            "description": "List of per-port preview policies to apply (replaces existing configured ports on this sandbox).",
+            "items": {
+              "type": "object",
+              "properties": {
+                "port": {
+                  "type": "integer",
+                  "description": "Guest TCP port number (1-65535; ports 6901, 6902, 9222 are reserved)."
+                },
+                "auth_mode": {
+                  "type": "string",
+                  "enum": [
+                    "private",
+                    "password",
+                    "key",
+                    "public_webhook"
+                  ],
+                  "description": "Inbound preview visibility and auth mode for this port."
+                },
+                "password": {
+                  "type": "string",
+                  "description": "Plaintext password (8-256 bytes) hashed on write when auth_mode is password."
+                },
+                "key": {
+                  "type": "string",
+                  "description": "Optional custom r0pk_* preview key; omit to auto-generate when auth_mode is key."
+                },
+                "rotate_key": {
+                  "type": "boolean",
+                  "description": "Generate and return a fresh r0pk_* preview key when auth_mode is key."
+                },
+                "webhook_signature_header": {
+                  "type": "string",
+                  "description": "Optional HMAC-SHA256 signature header name for public_webhook mode (e.g. X-Hub-Signature-256)."
+                },
+                "webhook_signature_prefix": {
+                  "type": "string",
+                  "description": "Optional signature prefix stripped before hex compare (e.g. sha256=)."
+                },
+                "webhook_secret_ref": {
+                  "type": "string",
+                  "description": "Optional Ring0 Secrets Vault secret name for HMAC-SHA256 webhook verification."
+                },
+                "label": {
+                  "type": "string",
+                  "description": "Optional human-readable label for this preview port."
+                }
+              },
+              "required": [
+                "port",
+                "auth_mode"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id",
+          "ports"
+        ]
+      }
+    },
+    {
+      "name": "ring0_delete_preview_port",
+      "toolset": "sandboxes",
+      "privilege": "operator",
+      "description": "Remove a custom inbound preview port policy and revert that port to default private signed-grant authentication.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/sandboxes/{id}/preview-ports/{port}",
+        "pathParams": {
+          "id": "sandbox_id",
+          "port": "port"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "port": {
+            "type": "integer",
+            "description": "Configured guest TCP port number to revert to private mode."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id",
+          "port"
         ]
       }
     },
@@ -825,7 +1539,7 @@
       "description": "Write UTF-8 text or base64-encoded binary content to a file inside a sandbox.",
       "annotations": {
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": true,
         "openWorldHint": false
       },
@@ -936,6 +1650,14 @@
           "freeze_ttl_hours": {
             "type": "integer",
             "description": "Retention TTL in hours for an auto-frozen crash artifact (1 to 168, default 48)."
+          },
+          "callback_url": {
+            "type": "string",
+            "description": "Optional HTTPS callback URL invoked with a signed run.completed or run.failed webhook when this run exits."
+          },
+          "callback_secret": {
+            "type": "string",
+            "description": "Optional HMAC signing secret or vault reference (secret:NAME) for callback_url."
           }
         },
         "additionalProperties": false,
@@ -1014,6 +1736,54 @@
           "run_id": {
             "type": "string",
             "description": "Durable run ID returned by ring0_start_run."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id",
+          "run_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_wait_run",
+      "toolset": "runs",
+      "privilege": "agent",
+      "description": "Block up to timeout_secs (1 to 120, default 30) until a durable command run reaches a terminal state, returning immediately on completion or returning the current running status cleanly on timeout.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/sandboxes/{id}/runs/{run_id}/wait",
+        "pathParams": {
+          "id": "sandbox_id",
+          "run_id": "run_id"
+        },
+        "queryParams": {
+          "timeout_secs": "timeout_secs"
+        },
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "run_id": {
+            "type": "string",
+            "description": "Durable run ID returned by ring0_start_run."
+          },
+          "timeout_secs": {
+            "type": "integer",
+            "description": "Maximum seconds to block waiting for completion (1 to 120, default 30)."
           }
         },
         "additionalProperties": false,
@@ -1235,7 +2005,7 @@
           },
           "policy": {
             "type": "object",
-            "description": "Full NetworkPolicy object (outbound, inbound, allow_domains, learn_window_secs, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals, git_rules, postgres_rules, pinned host-key ssh_rules, redis_rules, mysql_rules, mongo_rules, and kafka_rules)."
+            "description": "Full NetworkPolicy object (outbound, inbound, allow_domains, learn_window_secs, ordered l7_rules, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals with optional inject_in_json_body, upstream_proxy, git_rules, postgres_rules, pinned host-key ssh_rules, redis_rules, mysql_rules, mongo_rules, and kafka_rules)."
           }
         },
         "additionalProperties": false,
@@ -1665,7 +2435,7 @@
       "name": "ring0_desktop_input",
       "toolset": "desktop",
       "privilege": "agent",
-      "description": "Send mouse or keyboard input (mouse_move, mouse_click, type_text, key_press, scroll) to the sandbox virtual desktop.",
+      "description": "Send mouse or keyboard input (mouse_move, mouse_click, double_click, mouse_down, mouse_up, mouse_drag, type_text, key_press, key_down, key_up, scroll) with optional modifiers, click count, horizontal scroll, and held state tracking to the sandbox virtual desktop or browser surface.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
@@ -1696,26 +2466,59 @@
             "enum": [
               "mouse_move",
               "mouse_click",
+              "double_click",
+              "mouse_down",
+              "mouse_up",
+              "mouse_drag",
               "type_text",
               "key_press",
+              "key_down",
+              "key_up",
               "scroll"
+            ]
+          },
+          "target": {
+            "type": "string",
+            "description": "Display surface to receive input: desktop (default) or browser.",
+            "enum": [
+              "desktop",
+              "browser"
             ]
           },
           "x": {
             "type": "integer",
-            "description": "X pixel coordinate for mouse/scroll actions."
+            "description": "X pixel coordinate (0..=16384) for mouse/scroll/drag actions (optional with y on mouse_down/mouse_up)."
           },
           "y": {
             "type": "integer",
-            "description": "Y pixel coordinate for mouse/scroll actions."
+            "description": "Y pixel coordinate (0..=16384) for mouse/scroll/drag actions (optional with x on mouse_down/mouse_up)."
+          },
+          "end_x": {
+            "type": "integer",
+            "description": "Destination X pixel coordinate (0..=16384) for mouse_drag."
+          },
+          "end_y": {
+            "type": "integer",
+            "description": "Destination Y pixel coordinate (0..=16384) for mouse_drag."
           },
           "button": {
             "type": "integer",
-            "description": "Mouse button (1=left, 2=middle, 3=right) for mouse_click."
+            "description": "Mouse button (1=left, 2=middle, 3=right) for mouse_click, double_click, mouse_down, mouse_up, and mouse_drag."
           },
           "count": {
             "type": "integer",
-            "description": "Click count (e.g. 2 for double-click)."
+            "description": "Click count (1..=10, e.g. 2 for double-click) for mouse_click."
+          },
+          "steps": {
+            "type": "integer",
+            "description": "Number of intermediate pointer steps (1..=100, default 10) for mouse_drag."
+          },
+          "modifiers": {
+            "type": "array",
+            "description": "Optional modifier keys (ctrl, alt, shift, super, cmd) held during mouse_click, double_click, mouse_drag, or scroll.",
+            "items": {
+              "type": "string"
+            }
           },
           "text": {
             "type": "string",
@@ -1723,11 +2526,15 @@
           },
           "key": {
             "type": "string",
-            "description": "Key symbol (e.g. Return, Ctrl+s) for key_press."
+            "description": "Key symbol (e.g. Return, Shift_L, ctrl+s) for key_press, key_down, or key_up."
           },
           "delta_y": {
             "type": "integer",
-            "description": "Vertical scroll delta for scroll."
+            "description": "Vertical scroll delta (-100..=100; positive scrolls down, negative scrolls up) for scroll."
+          },
+          "delta_x": {
+            "type": "integer",
+            "description": "Horizontal scroll delta (-100..=100; positive scrolls right, negative scrolls left) for scroll."
           }
         },
         "additionalProperties": false,
@@ -2733,6 +3540,13 @@
               "type": "string"
             },
             "description": "Optional per-branch labels."
+          },
+          "sandbox_labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional key-value sandbox labels merged onto inherited source sandbox labels for each race branch."
           },
           "max_compute_cost_usd": {
             "type": "number",
@@ -3960,7 +4774,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Subscribed event types (e.g. sandbox.created, sandbox.hibernated, approval.pending)."
+            "description": "Subscribed event types (ready, hibernated, woken, forked, resized, stopped, destroyed, approval_required, doom_loop_triggered, idle_warning, ttl_expiring)."
           },
           "enabled": {
             "type": "boolean",
@@ -4163,6 +4977,13 @@
             },
             "description": "Explicit permission scopes (e.g. [\"sandboxes:read\", \"sandboxes:operate\"])."
           },
+          "sandbox_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional list of sandbox IDs (up to 64) to pin this API key to."
+          },
           "auto_scope_days": {
             "type": "integer",
             "description": "Optional learning window in days before auto-locking observed scopes."
@@ -4179,10 +5000,102 @@
       }
     },
     {
+      "name": "ring0_api_key_self",
+      "toolset": "access",
+      "privilege": "agent",
+      "description": "Introspect the calling API key's metadata (id, name, org_id, scopes, sandbox_ids, expires_at_unix, parent_key_id, and auto_scope_status; never returns raw key material).",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/api-keys/self",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_attenuate_api_key",
+      "toolset": "access",
+      "privilege": "operator",
+      "description": "Mint a strictly narrower child API key from the calling API key in place (subset scopes, subset sandbox_ids, and bounded TTL).",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/api-keys/attenuate",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Optional human-readable label for the attenuated child key."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional subset of the calling key's scopes."
+          },
+          "sandbox_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional sandbox IDs (up to 64) to pin this child key to (must be a non-empty subset if parent is pinned)."
+          },
+          "expires_in_secs": {
+            "type": "integer",
+            "description": "Optional expiration TTL in seconds (cannot exceed parent expiration)."
+          },
+          "expires_in_days": {
+            "type": "integer",
+            "description": "Optional expiration TTL in days (1-90; cannot exceed parent expiration)."
+          },
+          "max_ttl_secs": {
+            "type": "integer",
+            "description": "Optional upper-bound TTL cap in seconds."
+          },
+          "ttl_preset": {
+            "type": "string",
+            "enum": [
+              "15m",
+              "1h",
+              "24h"
+            ],
+            "description": "Short-TTL preset for browser or IDE client sessions."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "ring0_revoke_api_key",
       "toolset": "access",
       "privilege": "operator",
-      "description": "Permanently revoke an API key by ID.",
+      "description": "Permanently revoke an API key by ID (cascades to active attenuated child keys by default).",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": true,
@@ -4195,7 +5108,9 @@
         "pathParams": {
           "id": "api_key_id"
         },
-        "queryParams": {},
+        "queryParams": {
+          "cascade": "cascade"
+        },
         "headerParams": {},
         "bodyFields": {},
         "responseMode": "json"
@@ -4206,6 +5121,10 @@
           "api_key_id": {
             "type": "string",
             "description": "API key ID to revoke."
+          },
+          "cascade": {
+            "type": "boolean",
+            "description": "Revoke active attenuated child keys derived from this key (default true)."
           }
         },
         "additionalProperties": false,
@@ -5051,6 +5970,116 @@
       }
     },
     {
+      "name": "ring0_debug_gha_job",
+      "toolset": "ci",
+      "privilege": "agent",
+      "description": "Spawn a clean, secret-free Safe YOLO debug sandbox pre-seeded with a GitHub Actions job's metadata, repro helper, and optional clean CI cache snapshot.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/integrations/github-actions/jobs/{job_id}/debug",
+        "pathParams": {
+          "job_id": "job_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {
+          "name": "name",
+          "size": "size",
+          "ttl_secs": "ttl_secs",
+          "network_policy": "network_policy",
+          "include_snapshot": "include_snapshot",
+          "race_count": "race_count"
+        },
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "description": "GitHub Actions job record ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Optional human-friendly name for the debug sandbox."
+          },
+          "size": {
+            "type": "string",
+            "description": "Optional compute size tier override (defaults to the job's tier).",
+            "enum": [
+              "micro",
+              "small",
+              "default",
+              "large",
+              "xlarge"
+            ]
+          },
+          "ttl_secs": {
+            "type": "integer",
+            "description": "Optional hard TTL in seconds before stopping the debug sandbox (default 14400)."
+          },
+          "network_policy": {
+            "type": "object",
+            "description": "Optional Safe YOLO network policy override (defaults to strict outbound deny)."
+          },
+          "include_snapshot": {
+            "type": "boolean",
+            "description": "Clone from an authorized, secret-free CI cache or pre-teardown snapshot when available."
+          },
+          "race_count": {
+            "type": "integer",
+            "description": "Optional number of parallel debug sandboxes to launch (1 to 8)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "job_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_gha_job_right_sizing",
+      "toolset": "ci",
+      "privilege": "agent",
+      "description": "Get actionable CPU and RAM right-sizing advice, estimated savings, and workflow label recommendations for a GitHub Actions CI job.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/integrations/github-actions/jobs/{job_id}/right-sizing",
+        "pathParams": {
+          "job_id": "job_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "job_id": {
+            "type": "string",
+            "description": "GitHub Actions job record ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "job_id"
+        ]
+      }
+    },
+    {
       "name": "ring0_get_github_app_status",
       "toolset": "ci",
       "privilege": "agent",
@@ -5263,6 +6292,44 @@
       }
     },
     {
+      "name": "ring0_docs_ask",
+      "toolset": "account",
+      "privilege": "agent",
+      "description": "Search Ring0 documentation and retrieve cited excerpts with canonical documentation and Markdown URLs.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/docs/ask",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Question or CLI/API topic to search in Ring0 documentation."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of matching sections to return (1 to 15, default 5)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "query"
+        ]
+      }
+    },
+    {
       "name": "ring0_get_me",
       "toolset": "account",
       "privilege": "agent",
@@ -5364,6 +6431,115 @@
         "type": "object",
         "properties": {},
         "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_billing_usage",
+      "toolset": "account",
+      "privilege": "agent",
+      "description": "Query compute and LLM proxy cost attribution across active and deleted sandboxes (90-day retention), with group_by (sandbox, size, or label:<key>), label filtering, and top spenders.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/billing/usage",
+        "pathParams": {},
+        "queryParams": {
+          "from": "from",
+          "to": "to",
+          "group_by": "group_by",
+          "label": "label",
+          "label_key": "label_key",
+          "label_value": "label_value",
+          "sandbox_id": "sandbox_id",
+          "include_deleted": "include_deleted",
+          "limit": "limit"
+        },
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Optional start timestamp (RFC 3339, YYYY-MM-DD, or unix seconds). Defaults to 30 days before to."
+          },
+          "to": {
+            "type": "string",
+            "description": "Optional end timestamp (RFC 3339, YYYY-MM-DD, or unix seconds). Defaults to now."
+          },
+          "group_by": {
+            "type": "string",
+            "description": "Grouping dimension: sandbox (default), size, or label:<key>."
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional exact label filter formatted as key:value."
+          },
+          "label_key": {
+            "type": "string",
+            "description": "Optional label key filter (optionally paired with label_value)."
+          },
+          "label_value": {
+            "type": "string",
+            "description": "Optional exact label value paired with label_key."
+          },
+          "sandbox_id": {
+            "type": "string",
+            "description": "Optional single sandbox ID filter (live or deleted)."
+          },
+          "include_deleted": {
+            "type": "boolean",
+            "description": "Include deleted sandboxes in totals and breakdowns (default: true)."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of grouped rows to return (1 to 500; default: 50)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_sandbox_usage",
+      "toolset": "account",
+      "privilege": "agent",
+      "description": "Get post-delete compute and LLM proxy cost attribution breakdown and labels for one sandbox.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/billing/usage/sandboxes/{id}",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID (active or deleted within 90-day retention)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
       }
     },
     {
@@ -6719,6 +7895,13 @@
           "freeze_on_failure": {
             "type": "boolean",
             "description": "Freeze a live debug artifact whenever a task fails or times out (default: false)."
+          },
+          "labels": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional key-value labels attached to every eval task sandbox for cost attribution."
           }
         },
         "additionalProperties": false,
@@ -6913,6 +8096,137 @@
       "http": {
         "method": "POST",
         "path": "/integrations/slack-approvals/test",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_get_otel_config",
+      "toolset": "automation",
+      "privilege": "operator",
+      "description": "Inspect the organization's OpenTelemetry OTLP/HTTP telemetry exporter configuration and delivery stats (headers masked).",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/observability/otel",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_set_otel_config",
+      "toolset": "automation",
+      "privilege": "operator",
+      "description": "Configure or update the organization's OpenTelemetry OTLP/HTTP JSON exporter (Pro & Scale plans). Auth headers are encrypted at rest and never returned in plaintext.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "PUT",
+        "path": "/observability/otel",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Enable or disable background OTLP/HTTP telemetry export."
+          },
+          "endpoint_url": {
+            "type": "string",
+            "description": "HTTPS OTLP/HTTP collector endpoint URL (public addresses only)."
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Optional custom HTTP headers stored encrypted at rest (omit to preserve existing headers, pass {} to clear)."
+          },
+          "auth_secret_ref": {
+            "type": "string",
+            "description": "Optional organization Vault secret reference (e.g. secret:OTEL_TOKEN) attached as Authorization header."
+          },
+          "include_events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional telemetry event categories to export (sandbox.lifecycle, sandbox.exec, sandbox.warnings, security.dlp, security.approvals, security.doom_loop, receipts)."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_delete_otel_config",
+      "toolset": "automation",
+      "privilege": "operator",
+      "description": "Delete the organization's OpenTelemetry OTLP/HTTP exporter configuration and stored encrypted headers.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/observability/otel",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_test_otel_config",
+      "toolset": "automation",
+      "privilege": "operator",
+      "description": "Send a synthetic test OTLP/HTTP JSON span or log record to the configured collector and report delivery status (Pro & Scale plans).",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "http": {
+        "method": "POST",
+        "path": "/observability/otel/test",
         "pathParams": {},
         "queryParams": {},
         "headerParams": {},
@@ -8350,6 +9664,276 @@
           "grant_id",
           "action",
           "note"
+        ]
+      }
+    },
+    {
+      "name": "ring0_test_upstream_proxy",
+      "toolset": "network",
+      "privilege": "operator",
+      "description": "Pre-validate BYO upstream egress proxy connectivity, authentication, and public-IP policy for a sandbox without modifying its active policy.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "http": {
+        "method": "POST",
+        "path": "/sandboxes/{id}/network-policy/test-upstream",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {
+          "upstream_proxy": "upstream_proxy",
+          "probe_host": "probe_host",
+          "probe_port": "probe_port"
+        },
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "upstream_proxy": {
+            "type": "object",
+            "description": "Optional candidate UpstreamProxyConfig (url, username, auth_secret_ref, bypass_domains, attach_sandbox_id_header) to test before applying; defaults to the sandbox's active upstream_proxy."
+          },
+          "probe_host": {
+            "type": "string",
+            "description": "Optional target hostname to tunnel during the connectivity check (default: example.com)."
+          },
+          "probe_port": {
+            "type": "integer",
+            "description": "Optional target TCP port to tunnel during the connectivity check (default: 443)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_mint_sandbox_oidc_token",
+      "toolset": "sandboxes",
+      "privilege": "agent",
+      "description": "Mint a short-lived asymmetric ES256/RS256 OIDC workload identity JWT for a sandbox verifiable against /.well-known/jwks.json (AWS STS, GCP WIF, or custom gateways).",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/sandboxes/{id}/oidc-token",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {
+          "audience": "audience",
+          "ttl_secs": "ttl_secs",
+          "grant_id": "grant_id"
+        },
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "audience": {
+            "type": "string",
+            "description": "Target audience claim (aud), for example sts.amazonaws.com or a GCP Workload Identity provider URI."
+          },
+          "ttl_secs": {
+            "type": "integer",
+            "description": "Optional token lifetime in seconds (60..=3600, default 300)."
+          },
+          "grant_id": {
+            "type": "string",
+            "description": "Optional authority grant ID to include in the signed claims."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id",
+          "audience"
+        ]
+      }
+    },
+    {
+      "name": "ring0_get_oidc_jwks",
+      "toolset": "account",
+      "privilege": "agent",
+      "description": "Fetch the public asymmetric ES256/RS256 JWK Set (/.well-known/jwks.json) used to verify Ring0 sandbox OIDC workload identity tokens offline.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/.well-known/jwks.json",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_list_oidc_trust_bindings",
+      "toolset": "account",
+      "privilege": "operator",
+      "description": "List inbound OIDC Workload Identity Federation trust bindings configured for the active organization.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/auth/oidc-trust-bindings",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_create_oidc_trust_binding",
+      "toolset": "account",
+      "privilege": "operator",
+      "description": "Create an inbound OIDC Workload Identity Federation trust binding allowing keyless JWT exchange (GitHub Actions, Google, AWS, Vercel) for short-lived scoped Ring0 bearer tokens.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/auth/oidc-trust-bindings",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {
+          "name": "name",
+          "issuer": "issuer",
+          "jwks_uri": "jwks_uri",
+          "audience": "audience",
+          "subject_pattern": "subject_pattern",
+          "claim_match": "claim_match",
+          "granted_scopes": "granted_scopes",
+          "max_ttl_secs": "max_ttl_secs"
+        },
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Human-friendly binding name."
+          },
+          "issuer": {
+            "type": "string",
+            "description": "Trusted HTTPS OIDC issuer URL (for example https://token.actions.githubusercontent.com)."
+          },
+          "jwks_uri": {
+            "type": "string",
+            "description": "Optional explicit HTTPS JWKS URI override (defaults to OIDC discovery)."
+          },
+          "audience": {
+            "type": "string",
+            "description": "Required JWT audience claim (aud), for example https://api.ring0.run."
+          },
+          "subject_pattern": {
+            "type": "string",
+            "description": "Optional exact or wildcard pattern matching the JWT sub claim."
+          },
+          "claim_match": {
+            "type": "object",
+            "description": "Exact claim matchers (for example repository_owner, repository, ref)."
+          },
+          "granted_scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Explicit least-privilege Ring0 scopes granted to exchanged tokens (wildcard '*' is not permitted)."
+          },
+          "max_ttl_secs": {
+            "type": "integer",
+            "description": "Maximum exchanged bearer token TTL in seconds (60..=3600, default 900)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "issuer",
+          "audience",
+          "granted_scopes"
+        ]
+      }
+    },
+    {
+      "name": "ring0_delete_oidc_trust_binding",
+      "toolset": "account",
+      "privilege": "operator",
+      "description": "Delete an inbound OIDC trust binding and immediately revoke all active short-lived tokens exchanged from it.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/auth/oidc-trust-bindings/{id}",
+        "pathParams": {
+          "id": "binding_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "binding_id": {
+            "type": "string",
+            "description": "Target OIDC trust binding ID (otb-...)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "binding_id"
         ]
       }
     }

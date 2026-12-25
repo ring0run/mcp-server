@@ -1,7 +1,7 @@
 /**
  * @ring0/mcp-server: MCP JSON-RPC 2.0 stdio server for ring0.run (zero third-party dependencies).
  *
- * Drives all 184 tools directly from the canonical `tools.json` manifest so local stdio
+ * Drives all 212 tools directly from the canonical `tools.json` manifest so local stdio
  * and hosted Streamable HTTP (`https://api.ring0.run/mcp`) stay at 100% API parity.
  */
 
@@ -126,6 +126,7 @@ export interface Ring0McpServerOptions {
   edgeUrl?: string;
   apiKey?: string;
   toolsets?: string[];
+  sandbox?: string;
   allowAdminTools?: boolean;
 }
 
@@ -149,19 +150,261 @@ export const RESTRICTED_OPERATOR_TOOLS: ReadonlySet<string> = new Set(
   ALL_CATALOG_ENTRIES.filter((entry) => !isAgentToolPrivilege(entry)).map((entry) => entry.name),
 );
 
-function toPublicToolDefinition(entry: CatalogToolEntry): McpToolDefinition {
+/**
+ * Policy-override arguments on agent-privilege tools that derive a microVM from an existing
+ * sandbox, receipt, or CI job. Disabled under ambient CLI fallback credentials so a prompt-injected
+ * agent cannot relax egress, approval, or budget controls by branching into an open child VM.
+ */
+export const RESTRICTED_DERIVED_VM_POLICY_ARGS: Readonly<Record<string, readonly string[]>> = {
+  ring0_fork: ["network_policy"],
+  ring0_start_race: ["network_policy", "budgets"],
+  ring0_rewind_sandbox: ["network_policy"],
+  ring0_debug_fork_receipt: ["network_policy"],
+  ring0_debug_gha_job: ["network_policy"],
+};
+
+/**
+ * Snapshot-capable creation tools where combining `from_snapshot` with `network_policy`
+ * under ambient CLI fallback credentials could boot a restricted snapshot with a relaxed policy.
+ */
+export const RESTRICTED_SNAPSHOT_POLICY_TOOLS: ReadonlySet<string> = new Set([
+  "ring0_create_sandbox",
+  "ring0_get_or_create_named_sandbox",
+  "ring0_create_eval",
+]);
+
+/**
+ * Per-tool minimum HTTP client timeout overrides (milliseconds), aligned with `@ring0/sdk`
+ * long-running mutation and exec headroom so completed server operations are not aborted at 60s.
+ */
+export const TOOL_DEFAULT_TIMEOUT_MS: Readonly<Record<string, number>> = {
+  ring0_create_sandbox: 120_000,
+  ring0_get_or_create_named_sandbox: 120_000,
+  ring0_resize_sandbox: 120_000,
+  ring0_hibernate: 120_000,
+  ring0_wake: 120_000,
+  ring0_stop_sandbox: 120_000,
+  ring0_fork: 120_000,
+  ring0_recover_sandbox: 120_000,
+  ring0_exec: 75_000,
+  ring0_start_run: 120_000,
+  ring0_wait_run: 75_000,
+  ring0_create_snapshot: 300_000,
+  ring0_snapshot_volume: 180_000,
+  ring0_start_race: 180_000,
+  ring0_promote_race: 120_000,
+  ring0_create_stack: 180_000,
+  ring0_hibernate_stack: 120_000,
+  ring0_wake_stack: 120_000,
+  ring0_fork_stack: 180_000,
+  ring0_debug_gha_job: 180_000,
+  ring0_freeze_debug_artifact: 120_000,
+  ring0_debug_fork_receipt: 120_000,
+  ring0_create_checkpoint: 120_000,
+  ring0_rewind_sandbox: 120_000,
+  ring0_create_template: 240_000,
+  ring0_build_template: 240_000,
+  ring0_create_eval: 180_000,
+  simulate_procedure: 180_000,
+  test_procedure_input: 120_000,
+  invoke_procedure: 120_000,
+  decide_procedure_approval: 120_000,
+  act_on_procedure_invocation: 120_000,
+};
+
+/**
+ * Compute the effective HTTP client timeout in milliseconds for an MCP tool invocation.
+ * Returns `0` to disable client timeout for `sse_collect` streams when `timeout_secs` is omitted,
+ * or `undefined` to fall back to `clientTimeoutMs`.
+ */
+export function resolveToolTimeoutMs(
+  entry: { name: string; http: { responseMode: string } },
+  args: Record<string, unknown>,
+  clientTimeoutMs: number,
+): number | undefined {
+  const rawTimeoutSecs =
+    typeof args.timeout_secs === "number" &&
+    Number.isFinite(args.timeout_secs) &&
+    args.timeout_secs > 0
+      ? args.timeout_secs
+      : undefined;
+
+  if (entry.http.responseMode === "sse_collect") {
+    if (rawTimeoutSecs !== undefined) {
+      return Math.max(clientTimeoutMs, (rawTimeoutSecs + 15) * 1000);
+    }
+    return 0;
+  }
+
+  if (clientTimeoutMs <= 0) {
+    return 0;
+  }
+
+  const toolDefault = TOOL_DEFAULT_TIMEOUT_MS[entry.name] ?? 0;
+  const argTimeout = rawTimeoutSecs !== undefined ? (rawTimeoutSecs + 15) * 1000 : 0;
+  const desired = Math.max(toolDefault, argTimeout);
+  if (desired > 0) {
+    return Math.max(clientTimeoutMs, desired);
+  }
+  return undefined;
+}
+
+/**
+ * Crisp essential workflow preset selected via `--toolsets core` / `RING0_MCP_TOOLSETS=core`
+ * (or `?toolsets=core` on hosted Streamable HTTP MCP).
+ */
+export const CORE_TOOLSET_TOOLS: ReadonlySet<string> = new Set([
+  "ring0_create_sandbox",
+  "ring0_list_sandboxes",
+  "ring0_get_sandbox",
+  "ring0_exec",
+  "ring0_read_file",
+  "ring0_write_file",
+  "ring0_hibernate",
+  "ring0_wake",
+  "ring0_fork",
+  "ring0_destroy_sandbox",
+  "ring0_create_preview_token",
+  "ring0_start_run",
+  "ring0_list_runs",
+  "ring0_read_run_output",
+  "ring0_list_approvals",
+  "ring0_list_secrets",
+]);
+
+/**
+ * Tools that accept `sandbox_id` in pathParams but destroy the sandbox or create new fleet
+ * sandboxes outside a single-sandbox pinned scope.
+ */
+export const SINGLE_SANDBOX_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
+  "ring0_destroy_sandbox",
+  "ring0_fork",
+  "ring0_start_race",
+  "ring0_recover_sandbox",
+]);
+
+const SENSITIVE_OUTPUT_KEYS: ReadonlySet<string> = new Set([
+  "authorization",
+  "cookie",
+  "set-cookie",
+  "set_cookie",
+  "jwt",
+  "dsn",
+  "otp",
+  "totp",
+  "password",
+  "private_key",
+  "private-key",
+]);
+
+const TOKEN_MINTING_TOOLS: ReadonlySet<string> = new Set([
+  "ring0_create_api_key",
+  "ring0_attenuate_api_key",
+  "ring0_create_preview_token",
+  "ring0_set_preview_ports",
+  "ring0_mint_sandbox_oidc_token",
+  "ring0_create_ws_ticket",
+  "ring0_create_webhook",
+  "ring0_rotate_webhook",
+  "create_authority_source",
+  "rotate_authority_source_secret",
+  "mint_authority_event",
+]);
+
+/**
+ * Returns true if a catalog tool is an in-sandbox agent tool permitted under `--sandbox <id>`.
+ */
+export function isSingleSandboxTool(entry: {
+  name: string;
+  privilege?: unknown;
+  http: { pathParams: Record<string, string> };
+}): boolean {
+  return (
+    isAgentToolPrivilege(entry) &&
+    Object.values(entry.http.pathParams).includes("sandbox_id") &&
+    !SINGLE_SANDBOX_EXCLUDED_TOOLS.has(entry.name)
+  );
+}
+
+export function scrubBearerToken(text: string, bearerToken: string): string {
+  if (!bearerToken || !text.includes(bearerToken)) return text;
+  return text.split(bearerToken).join("[redacted]");
+}
+
+export function scrubMcpOutputValue(
+  value: unknown,
+  bearerToken: string,
+  scrubSensitiveKeys: boolean,
+): unknown {
+  if (typeof value === "string") {
+    return scrubBearerToken(value, bearerToken);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => scrubMcpOutputValue(item, bearerToken, scrubSensitiveKeys));
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (scrubSensitiveKeys && SENSITIVE_OUTPUT_KEYS.has(k.trim().toLowerCase()) && v !== null && v !== undefined) {
+        out[k] = "[redacted]";
+      } else {
+        out[k] = scrubMcpOutputValue(v, bearerToken, scrubSensitiveKeys);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function toPublicToolDefinition(
+  entry: CatalogToolEntry,
+  pinnedSandbox?: string,
+  restrictOperatorTools = false,
+): McpToolDefinition {
+  const restrictedArgs = restrictOperatorTools
+    ? RESTRICTED_DERIVED_VM_POLICY_ARGS[entry.name]
+    : undefined;
+  const shouldStripProps = Boolean(restrictedArgs && restrictedArgs.length > 0);
+  if (!pinnedSandbox && !shouldStripProps) {
+    return {
+      name: entry.name,
+      description: entry.description,
+      annotations: entry.annotations,
+      inputSchema: entry.inputSchema,
+    };
+  }
+  const properties = shouldStripProps
+    ? Object.fromEntries(
+        Object.entries(entry.inputSchema.properties).filter(
+          ([key]) => !restrictedArgs!.includes(key),
+        ),
+      )
+    : entry.inputSchema.properties;
+  let required = entry.inputSchema.required;
+  if (pinnedSandbox && required !== undefined) {
+    required = required.filter((r) => r !== "sandbox_id");
+  }
+  if (shouldStripProps && required !== undefined) {
+    required = required.filter((r) => !restrictedArgs!.includes(r));
+  }
   return {
     name: entry.name,
     description: entry.description,
     annotations: entry.annotations,
-    inputSchema: entry.inputSchema,
+    inputSchema: {
+      ...entry.inputSchema,
+      properties,
+      ...(required !== undefined ? { required } : {}),
+    },
   };
 }
 
 /**
  * Complete canonical catalog of all ring0.run MCP tools (100% API parity).
  */
-export const TOOLS: readonly McpToolDefinition[] = ALL_CATALOG_ENTRIES.map(toPublicToolDefinition);
+export const TOOLS: readonly McpToolDefinition[] = ALL_CATALOG_ENTRIES.map((entry) =>
+  toPublicToolDefinition(entry),
+);
 
 /**
  * Distinct toolset names available for optional `--toolsets` / `RING0_MCP_TOOLSETS` filtering.
@@ -249,24 +492,44 @@ function validateArguments(tool: CatalogToolEntry, args: Record<string, unknown>
   if (tool.name === "ring0_desktop_input") {
     const action = typeof args.action === "string" ? args.action : "";
     if (
-      (action === "mouse_move" || action === "mouse_click") &&
+      (action === "mouse_move" || action === "mouse_click" || action === "double_click") &&
       (typeof args.x !== "number" || typeof args.y !== "number")
     ) {
       throw new Error(`${action} requires integer arguments 'x' and 'y'`);
     }
+    if (action === "mouse_down" || action === "mouse_up") {
+      const hasX = typeof args.x === "number";
+      const hasY = typeof args.y === "number";
+      if (hasX !== hasY) {
+        throw new Error(`${action} requires both 'x' and 'y' when coordinates are specified`);
+      }
+    }
+    if (
+      action === "mouse_drag" &&
+      (typeof args.x !== "number" ||
+        typeof args.y !== "number" ||
+        typeof args.end_x !== "number" ||
+        typeof args.end_y !== "number")
+    ) {
+      throw new Error("mouse_drag requires integer arguments 'x', 'y', 'end_x', and 'end_y'");
+    }
     if (action === "type_text" && typeof args.text !== "string") {
       throw new Error("type_text requires string argument 'text'");
     }
-    if (action === "key_press" && typeof args.key !== "string") {
-      throw new Error("key_press requires string argument 'key'");
-    }
     if (
-      action === "scroll" &&
-      (typeof args.x !== "number" ||
-        typeof args.y !== "number" ||
-        typeof args.delta_y !== "number")
+      (action === "key_press" || action === "key_down" || action === "key_up") &&
+      typeof args.key !== "string"
     ) {
-      throw new Error("scroll requires integer arguments 'x', 'y', and 'delta_y'");
+      throw new Error(`${action} requires string argument 'key'`);
+    }
+    if (action === "scroll") {
+      const dy = typeof args.delta_y === "number" ? args.delta_y : 0;
+      const dx = typeof args.delta_x === "number" ? args.delta_x : 0;
+      if (typeof args.x !== "number" || typeof args.y !== "number" || (dy === 0 && dx === 0)) {
+        throw new Error(
+          "scroll requires integer arguments 'x', 'y', and a non-zero 'delta_y' or 'delta_x'",
+        );
+      }
     }
   }
 }
@@ -503,6 +766,7 @@ function jsonTextResult(payload: unknown): McpCallToolResult {
 export class Ring0McpServer {
   readonly client: Ring0Client;
   readonly activeTools: readonly McpToolDefinition[];
+  readonly pinnedSandbox?: string;
   readonly usedFallbackCredentials: boolean;
   readonly allowAdminTools: boolean;
   private readonly _restrictOperatorTools: boolean;
@@ -558,6 +822,11 @@ export class Ring0McpServer {
       });
     }
 
+    const rawSandbox =
+      normalizeOptionalString(options.sandbox) ??
+      normalizeOptionalString(process.env.RING0_MCP_SANDBOX);
+    this.pinnedSandbox = rawSandbox ? validatePathSegment("sandbox", rawSandbox) : undefined;
+
     const allowAdminTools =
       options.allowAdminTools ??
       (isTruthyEnv(process.env.RING0_MCP_ALLOW_ADMIN_TOOLS) ||
@@ -574,20 +843,36 @@ export class Ring0McpServer {
             .filter(Boolean)
         : undefined);
 
-    const filterSet =
-      rawToolsets && rawToolsets.length > 0
-        ? new Set(rawToolsets.map((s) => s.toLowerCase()))
-        : null;
+    const normalizedToolsets = rawToolsets
+      ? rawToolsets.map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : [];
+    const unfiltered =
+      normalizedToolsets.length === 0 ||
+      normalizedToolsets.includes("all") ||
+      normalizedToolsets.includes("*");
+    const includeCorePreset = !unfiltered && normalizedToolsets.includes("core");
+    const toolsetSet = unfiltered
+      ? null
+      : new Set(normalizedToolsets.filter((s) => s !== "core"));
 
-    const toolsetEntries = filterSet
-      ? ALL_CATALOG_ENTRIES.filter((entry) => filterSet.has(entry.toolset.toLowerCase()))
-      : ALL_CATALOG_ENTRIES;
-    const entries = this._restrictOperatorTools
-      ? toolsetEntries.filter((entry) => isAgentToolPrivilege(entry))
+    const toolsetEntries = unfiltered
+      ? ALL_CATALOG_ENTRIES
+      : ALL_CATALOG_ENTRIES.filter(
+          (entry) =>
+            (toolsetSet !== null && toolsetSet.has(entry.toolset.toLowerCase())) ||
+            (includeCorePreset && CORE_TOOLSET_TOOLS.has(entry.name)),
+        );
+    const sandboxFiltered = this.pinnedSandbox
+      ? toolsetEntries.filter((entry) => isSingleSandboxTool(entry))
       : toolsetEntries;
+    const entries = this._restrictOperatorTools
+      ? sandboxFiltered.filter((entry) => isAgentToolPrivilege(entry))
+      : sandboxFiltered;
 
     this._activeToolEntries = new Map(entries.map((entry) => [entry.name, entry]));
-    this.activeTools = entries.map(toPublicToolDefinition);
+    this.activeTools = entries.map((entry) =>
+      toPublicToolDefinition(entry, this.pinnedSandbox, this._restrictOperatorTools),
+    );
     this.initialized = false;
   }
 
@@ -669,6 +954,16 @@ export class Ring0McpServer {
             ? (params.arguments as Record<string, unknown>)
             : {};
         const catalogEntry = typeof toolName === "string" ? ENTRY_BY_NAME.get(toolName) : undefined;
+        if (this.pinnedSandbox && catalogEntry && !isSingleSandboxTool(catalogEntry)) {
+          return {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: `Tool '${catalogEntry.name}' is outside single-sandbox scope (pinned to '${this.pinnedSandbox}')`,
+            },
+          };
+        }
         if (this._restrictOperatorTools && catalogEntry && !isAgentToolPrivilege(catalogEntry)) {
           result = this._restrictedOperatorToolError(catalogEntry.name);
         } else if (typeof toolName !== "string" || !this._activeToolEntries.has(toolName)) {
@@ -681,7 +976,37 @@ export class Ring0McpServer {
             },
           };
         } else {
-          result = await this._callTool(toolName, toolArgs);
+          let effectiveArgs = toolArgs;
+          if (this.pinnedSandbox) {
+            if (
+              toolName === "ring0_rewind_sandbox" &&
+              typeof toolArgs.fork_name === "string" &&
+              toolArgs.fork_name.trim().length > 0
+            ) {
+              return {
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32602,
+                  message: `Sandbox scope violation: branching via fork_name is not allowed when pinned to '${this.pinnedSandbox}'`,
+                },
+              };
+            }
+            const supplied = toolArgs.sandbox_id;
+            if (supplied === undefined || supplied === null) {
+              effectiveArgs = { ...toolArgs, sandbox_id: this.pinnedSandbox };
+            } else if (supplied !== this.pinnedSandbox) {
+              return {
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32602,
+                  message: `Sandbox scope violation: MCP server is pinned to sandbox '${this.pinnedSandbox}'`,
+                },
+              };
+            }
+          }
+          result = await this._callTool(toolName, effectiveArgs);
         }
       } else {
         return {
@@ -745,6 +1070,60 @@ export class Ring0McpServer {
     };
   }
 
+  private _restrictedOperatorArgError(name: string, argument: string): McpCallToolResult {
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              error: "operator_tool_restricted",
+              tool: name,
+              argument,
+              message: `Argument '${argument}' on '${name}' is disabled when using ambient CLI credentials (~/.config/ring0/credentials.json) so derived sandboxes inherit their source policy. Pass a dedicated scoped RING0_API_KEY (or --api-key), or explicitly opt in with --allow-admin-tools (or RING0_MCP_ALLOW_ADMIN_TOOLS=1 / allowAdminTools: true).`,
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+      isError: true,
+    };
+  }
+
+  private _findRestrictedOperatorArg(
+    entry: CatalogToolEntry,
+    args: Record<string, unknown>,
+  ): string | undefined {
+    const derivedRestricted = RESTRICTED_DERIVED_VM_POLICY_ARGS[entry.name];
+    if (derivedRestricted) {
+      for (const argName of derivedRestricted) {
+        if (args[argName] !== undefined && args[argName] !== null) {
+          return argName;
+        }
+      }
+    }
+    if (RESTRICTED_SNAPSHOT_POLICY_TOOLS.has(entry.name)) {
+      const hasSnapshot =
+        typeof args.from_snapshot === "string" && args.from_snapshot.trim().length > 0;
+      if (hasSnapshot && args.network_policy !== undefined && args.network_policy !== null) {
+        return "network_policy";
+      }
+    }
+    if (entry.name === "ring0_create_stack" && Array.isArray(args.services)) {
+      for (const svc of args.services) {
+        if (isPlainObject(svc)) {
+          const hasSnapshot =
+            typeof svc.from_snapshot === "string" && svc.from_snapshot.trim().length > 0;
+          if (hasSnapshot && svc.network_policy !== undefined && svc.network_policy !== null) {
+            return "services[].network_policy";
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
   private async _callTool(
     name: string,
     args: Record<string, unknown>,
@@ -756,6 +1135,12 @@ export class Ring0McpServer {
       }
       if (this._restrictOperatorTools && !isAgentToolPrivilege(entry)) {
         return this._restrictedOperatorToolError(entry.name);
+      }
+      if (this._restrictOperatorTools) {
+        const restrictedArg = this._findRestrictedOperatorArg(entry, args);
+        if (restrictedArg) {
+          return this._restrictedOperatorArgError(entry.name, restrictedArg);
+        }
       }
       validateArguments(entry, args);
 
@@ -818,11 +1203,10 @@ export class Ring0McpServer {
         }
       }
 
-      const timeoutSecs = typeof args.timeout_secs === "number" ? args.timeout_secs : undefined;
-      const timeoutMs =
-        timeoutSecs !== undefined && timeoutSecs > 0
-          ? Math.max(this.client.timeoutMs, (timeoutSecs + 15) * 1000)
-          : undefined;
+      const timeoutMs = resolveToolTimeoutMs(entry, args, this.client.timeoutMs);
+
+      const bearerToken = this.client.apiKey ?? "";
+      const scrubSensitiveKeys = !TOKEN_MINTING_TOOLS.has(entry.name);
 
       if (entry.http.responseMode === "sse_collect") {
         const resp = await this._rawRequest<Response>(entry.http.method, resolvedPath, {
@@ -833,7 +1217,12 @@ export class Ring0McpServer {
           timeoutMs,
         });
         const rawText = await resp.text();
-        return jsonTextResult(parseSsePayload(rawText));
+        const scrubbedSse = scrubMcpOutputValue(
+          parseSsePayload(rawText),
+          bearerToken,
+          scrubSensitiveKeys,
+        );
+        return jsonTextResult(scrubbedSse);
       }
 
       const data = await this._rawRequest<unknown>(entry.http.method, resolvedPath, {
@@ -854,6 +1243,16 @@ export class Ring0McpServer {
         if (typeof shot.image_base64 === "string" && shot.image_base64.length > 0) {
           const fmt = String(shot.format || args.format || "png").toLowerCase();
           const mimeType = fmt === "webp" ? "image/webp" : "image/png";
+          const meta = scrubMcpOutputValue(
+            {
+              sandbox_id: pathValues.sandbox_id ?? args.sandbox_id,
+              format: shot.format ?? fmt,
+              bytes: shot.bytes,
+              duration_ms: shot.duration_ms,
+            },
+            bearerToken,
+            scrubSensitiveKeys,
+          );
           return {
             content: [
               {
@@ -863,16 +1262,7 @@ export class Ring0McpServer {
               },
               {
                 type: "text",
-                text: JSON.stringify(
-                  {
-                    sandbox_id: pathValues.sandbox_id ?? args.sandbox_id,
-                    format: shot.format ?? fmt,
-                    bytes: shot.bytes,
-                    duration_ms: shot.duration_ms,
-                  },
-                  null,
-                  2,
-                ),
+                text: JSON.stringify(meta, null, 2),
               },
             ],
             isError: false,
@@ -887,9 +1277,10 @@ export class Ring0McpServer {
         return jsonTextResult({ ok: true, ...pathValues });
       }
 
-      return jsonTextResult(data);
+      return jsonTextResult(scrubMcpOutputValue(data, bearerToken, scrubSensitiveKeys));
     } catch (err: unknown) {
-      const detail =
+      const bearerToken = this.client.apiKey ?? "";
+      const rawDetail =
         err instanceof Ring0Error
           ? {
               error: err.code,
@@ -900,6 +1291,7 @@ export class Ring0McpServer {
               error: "tool_error",
               message: err instanceof Error ? err.message : String(err),
             };
+      const detail = scrubMcpOutputValue(rawDetail, bearerToken, false);
       return {
         content: [{ type: "text", text: JSON.stringify(detail, null, 2) }],
         isError: true,
@@ -979,8 +1371,22 @@ export class Ring0McpServer {
         method,
         headers: reqHeaders,
         body: encodedBody,
+        redirect: "manual",
         signal: controller.signal,
       });
+
+      if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
+        await resp.body?.cancel().catch(() => {});
+        throw new Ring0Error(
+          `HTTP redirect (${resp.status || "opaque"}) is not permitted by Ring0McpServer`,
+          {
+            status: resp.status,
+            code: "redirect_not_allowed",
+            method,
+            path: cleanPath,
+          },
+        );
+      }
 
       if (!resp.ok) {
         const text = await resp.text().catch(() => "");

@@ -1,6 +1,6 @@
 # `@ring0/mcp-server`
 
-Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **184 tools** at 100% parity with the Control Plane REST API and official SDKs.
+Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **212 tools** at 100% parity with the Control Plane REST API and official SDKs.
 
 MCP access requires a subscribed organization.
 
@@ -38,22 +38,24 @@ Zero third-party dependencies, built on `@ring0/sdk`. Uses `RING0_API_KEY`, `--a
 }
 ```
 
-Optionally narrow the exposed toolset list with `--toolsets` or `RING0_MCP_TOOLSETS`:
+Optionally narrow the exposed toolset list with `--toolsets` (`RING0_MCP_TOOLSETS`), including the compact 16-tool `core` preset, or pin a session strictly to one sandbox with `--sandbox` (`RING0_MCP_SANDBOX`):
 
 ```bash
+RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets core
 RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files,runs,network
+RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --sandbox sbx-demo
 ```
 
-## Full API Parity (184 Tools Across 19 Toolsets)
+## Full API Parity (212 Tools Across 19 Toolsets)
 
-Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 184-tool catalog:
+Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 212-tool catalog:
 
 | Toolset | Tools | Capabilities |
 | :--- | :---: | :--- |
-| `sandboxes` | 21 | Create, list, inspect, update, resize, destroy, hibernate, wake, stop, live fork, recover, metrics, preview tokens, sync exec, schedules, and semantic checkpoints/rewind |
+| `sandboxes` | 32 | Create, atomic named get-or-create/get, list, inspect, update, resize, destroy, hibernate, wake (with optional disk-only reboot), keep-awake leases, lifecycle timeline, stop, live fork, recover, metrics, right-sizing advice, preview tokens, per-port preview auth policies, OIDC workload tokens, sync exec, schedules, and semantic checkpoints/rewind |
 | `files` | 2 | Read and write UTF-8 or base64 files directly over the out-of-band control channel |
-| `runs` | 6 | Disconnect-safe durable runs (`start`, `list`, `get`, cursor-resumable `read_run_output`, `cancel`) and multi-turn `prompt_sandbox` |
-| `network` | 22 | Safe YOLO egress policies, auto-tightening observations/lock/allow/relearn, doom-loop guardrails, VCR cassettes/flush, human approvals, private L3 VLANs, and host-side VLAN Tailscale peering |
+| `runs` | 7 | Disconnect-safe durable runs (`start`, `list`, `get`, blocking `wait`, cursor-resumable `read_run_output`, `cancel`) and multi-turn `prompt_sandbox` |
+| `network` | 23 | Safe YOLO egress policies, BYO upstream egress proxy connectivity checks, auto-tightening observations/lock/allow/relearn, doom-loop guardrails, VCR cassettes/flush, human approvals, private L3 VLANs, and host-side VLAN Tailscale peering |
 | `desktop` | 9 | Virtual desktop lifecycle, 1080p PNG/WebP screenshots, mouse/keyboard input, MP4 recording, and managed Chromium browser |
 | `storage` | 9 | Disk snapshots and host-side copy-on-write base volumes with immutable revisions and tainted egress DLP settings |
 | `stacks` | 7 | Multi-service KVM stacks sharing an isolated private VLAN with joint hibernate, wake, and fork |
@@ -64,11 +66,11 @@ Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `
 | `procedures` | 26 | Governed Go procedures with Event-Bound Authority, offline simulation, operator review and rollback, runtime policies, kill switches, idempotent invocation, human approvals, and signed receipts |
 | `config` | 5 | Reusable sandbox environment profiles |
 | `secrets` | 5 | Encrypted org secrets vault (write/rotate/delete/metadata; plaintext never returned) |
-| `access` | 11 | SSH keys, scoped and auto-scoping API keys, and connected OAuth MCP app grants |
-| `automation` | 9 | HMAC-signed lifecycle webhooks and one-tap Slack interactive approvals |
+| `access` | 13 | SSH keys, scoped/sandbox-pinned/auto-scoping API keys with self-introspection and monotonic attenuation, and connected OAuth MCP app grants |
+| `automation` | 13 | HMAC-signed lifecycle webhooks, one-tap Slack interactive approvals, and org OpenTelemetry OTLP/HTTP trace export |
 | `orgs` | 5 | Multi-organization workspaces and active org switching |
-| `ci` | 11 | Ephemeral bare-metal GitHub Actions runners, jobs, and GitHub App installation linking |
-| `account` | 10 | Health, caller identity, console overview, billing balance, plans, checkout/portal links, nodes, audit logs, and WebSocket tickets |
+| `ci` | 13 | Ephemeral bare-metal GitHub Actions runners, jobs, secret-free Safe YOLO CI job debug sandboxes, right-sizing advice, and GitHub App installation linking |
+| `account` | 17 | Health, caller identity, console overview, billing balance, 90-day compute & LLM usage attribution, per-sandbox cost breakdown, plans, checkout/portal links, nodes, audit logs, WebSocket tickets, offline docs ask, OIDC JWKS, and inbound OIDC trust bindings |
 
 ## Using with AI Agents
 
