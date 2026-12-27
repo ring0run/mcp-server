@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Ring0Client, Ring0Error } from "@ring0/sdk";
+import * as ring0Sdk from "@ring0/sdk";
 
 export const SERVER_INFO = {
   name: "ring0-mcp-server",
@@ -151,9 +152,9 @@ export const RESTRICTED_OPERATOR_TOOLS: ReadonlySet<string> = new Set(
 );
 
 /**
- * Policy-override arguments on agent-privilege tools that derive a microVM from an existing
- * sandbox, receipt, or CI job. Disabled under ambient CLI fallback credentials so a prompt-injected
- * agent cannot relax egress, approval, or budget controls by branching into an open child VM.
+ * Policy-override and limit-relaxation arguments on agent-privilege tools that derive a microVM
+ * or update sandbox lifecycle caps. Disabled under ambient CLI fallback credentials so a
+ * prompt-injected agent cannot relax egress, approval, compute cost, or TTL guardrails.
  */
 export const RESTRICTED_DERIVED_VM_POLICY_ARGS: Readonly<Record<string, readonly string[]>> = {
   ring0_fork: ["network_policy"],
@@ -161,7 +162,31 @@ export const RESTRICTED_DERIVED_VM_POLICY_ARGS: Readonly<Record<string, readonly
   ring0_rewind_sandbox: ["network_policy"],
   ring0_debug_fork_receipt: ["network_policy"],
   ring0_debug_gha_job: ["network_policy"],
+  ring0_update_sandbox: [
+    "max_compute_cost_usd",
+    "compute_cost_action",
+    "hard_ttl_secs",
+    "idle_hibernate_secs",
+  ],
 };
+
+/**
+ * Arguments rejected in single-sandbox pinned mode (`--sandbox <id>`) so a pinned agent cannot
+ * clear/raise compute cost caps, disable lifecycle limits, or schedule auto-destruction of the
+ * pinned sandbox via TTL or hibernation retention timers.
+ */
+export const PINNED_SANDBOX_RESTRICTED_ARGS: Readonly<Record<string, readonly string[]>> = {
+  ring0_update_sandbox: [
+    "max_compute_cost_usd",
+    "compute_cost_action",
+    "hard_ttl_secs",
+    "idle_hibernate_secs",
+    "sleep_ttl_secs",
+  ],
+  ring0_hibernate: ["sleep_ttl_secs"],
+};
+
+const MAX_RUN_OUTPUT_LONG_POLL_WAIT_MS = 15_000;
 
 /**
  * Snapshot-capable creation tools where combining `from_snapshot` with `network_policy`,
@@ -243,7 +268,19 @@ export function resolveToolTimeoutMs(
 
   const toolDefault = TOOL_DEFAULT_TIMEOUT_MS[entry.name] ?? 0;
   const argTimeout = rawTimeoutSecs !== undefined ? (rawTimeoutSecs + 15) * 1000 : 0;
-  const desired = Math.max(toolDefault, argTimeout);
+  let waitTimeout = 0;
+  if (entry.name === "ring0_read_run_output") {
+    const rawWaitMs =
+      typeof args.wait_ms === "number" && Number.isFinite(args.wait_ms) && args.wait_ms > 0
+        ? Math.min(Math.trunc(args.wait_ms), MAX_RUN_OUTPUT_LONG_POLL_WAIT_MS)
+        : args.follow === true
+          ? MAX_RUN_OUTPUT_LONG_POLL_WAIT_MS
+          : 0;
+    if (rawWaitMs > 0) {
+      waitTimeout = rawWaitMs + 15_000;
+    }
+  }
+  const desired = Math.max(toolDefault, argTimeout, waitTimeout);
   if (desired > 0) {
     return Math.max(clientTimeoutMs, desired);
   }
@@ -373,10 +410,22 @@ function toPublicToolDefinition(
   pinnedSandbox?: string,
   restrictOperatorTools = false,
 ): McpToolDefinition {
-  const restrictedArgs = restrictOperatorTools
-    ? RESTRICTED_DERIVED_VM_POLICY_ARGS[entry.name]
-    : undefined;
-  const shouldStripProps = Boolean(restrictedArgs && restrictedArgs.length > 0);
+  const restrictedSet = new Set<string>();
+  if (restrictOperatorTools) {
+    for (const arg of RESTRICTED_DERIVED_VM_POLICY_ARGS[entry.name] ?? []) {
+      restrictedSet.add(arg);
+    }
+  }
+  if (pinnedSandbox) {
+    for (const arg of PINNED_SANDBOX_RESTRICTED_ARGS[entry.name] ?? []) {
+      restrictedSet.add(arg);
+    }
+  }
+  const shouldStripProps = restrictedSet.size > 0;
+  const restrictPinnedTtlAction =
+    Boolean(pinnedSandbox) &&
+    entry.name === "ring0_update_sandbox" &&
+    isPlainObject(entry.inputSchema.properties.ttl_action);
   if (!pinnedSandbox && !shouldStripProps) {
     return {
       name: entry.name,
@@ -385,19 +434,26 @@ function toPublicToolDefinition(
       inputSchema: entry.inputSchema,
     };
   }
-  const properties = shouldStripProps
+  const properties: Record<string, unknown> = shouldStripProps
     ? Object.fromEntries(
-        Object.entries(entry.inputSchema.properties).filter(
-          ([key]) => !restrictedArgs!.includes(key),
-        ),
+        Object.entries(entry.inputSchema.properties).filter(([key]) => !restrictedSet.has(key)),
       )
-    : entry.inputSchema.properties;
+    : { ...entry.inputSchema.properties };
+  if (restrictPinnedTtlAction && isPlainObject(properties.ttl_action)) {
+    const ttlSchema = properties.ttl_action;
+    if (Array.isArray(ttlSchema.enum)) {
+      properties.ttl_action = {
+        ...ttlSchema,
+        enum: ttlSchema.enum.filter((val) => val !== "destroy"),
+      };
+    }
+  }
   let required = entry.inputSchema.required;
   if (pinnedSandbox && required !== undefined) {
     required = required.filter((r) => r !== "sandbox_id");
   }
   if (shouldStripProps && required !== undefined) {
-    required = required.filter((r) => !restrictedArgs!.includes(r));
+    required = required.filter((r) => !restrictedSet.has(r));
   }
   return {
     name: entry.name,
@@ -426,7 +482,7 @@ export const TOOLSETS: readonly string[] = Array.from(
 );
 
 interface PropertySchema {
-  type?: string;
+  type?: string | readonly string[];
   enum?: readonly string[];
   items?: { type?: string };
   additionalProperties?: { type?: string } | boolean;
@@ -440,7 +496,10 @@ function jsonType(value: unknown): string {
   return typeof value;
 }
 
-function matchesSchemaType(expected: string, actual: string): boolean {
+function matchesSchemaType(expected: string | readonly string[], actual: string): boolean {
+  if (Array.isArray(expected)) {
+    return expected.some((candidate) => matchesSchemaType(candidate, actual));
+  }
   if (expected === actual) return true;
   if (expected === "number" && actual === "integer") return true;
   return false;
@@ -619,6 +678,59 @@ export function validatePathSegment(name: string, value: unknown): string {
   return str;
 }
 
+/**
+ * Validate a snapshot identifier (which may be a slash-delimited dataset snapshot path such as
+ * `ring0/user-snapshots/sbx-abc@label`) before percent-encoding it into a single URL segment.
+ * Delegates to `@ring0/sdk`'s exported `validateSnapshotId` when available, with an identical
+ * local fallback for older `@ring0/sdk` releases.
+ */
+export function validateSnapshotId(name: string, value: unknown): string {
+  const sdkValidate = (
+    ring0Sdk as unknown as {
+      validateSnapshotId?: (val: unknown, paramName?: string) => string;
+    }
+  ).validateSnapshotId;
+  if (typeof sdkValidate === "function") {
+    return sdkValidate(value, name);
+  }
+  if (value === undefined || value === null) {
+    throw new Ring0Error(`${name} is required`, { code: "invalid_argument" });
+  }
+  if (typeof value !== "string") {
+    throw new Ring0Error(`Invalid ${name}: expected string`, { code: "invalid_argument" });
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed !== value) {
+    throw new Ring0Error(`Invalid ${name}: must not be empty or have surrounding whitespace`, {
+      code: "invalid_argument",
+    });
+  }
+  if (
+    value.startsWith("/") ||
+    value.endsWith("/") ||
+    value.includes("\\") ||
+    value.includes("?") ||
+    value.includes("#") ||
+    /\s/.test(value) ||
+    CONTROL_CHAR_RE.test(value) ||
+    ENCODED_TRAVERSAL_RE.test(value)
+  ) {
+    throw new Ring0Error(
+      `Invalid ${name}: contains disallowed separator, whitespace, control, or encoded traversal characters`,
+      { code: "invalid_argument" },
+    );
+  }
+  for (const part of value.split("/")) {
+    if (!part || part === "." || part === "..") {
+      throw new Ring0Error(
+        `Invalid ${name}: path traversal or empty segments are not allowed`,
+        { code: "invalid_argument" },
+      );
+    }
+  }
+  return value;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -716,17 +828,30 @@ export function readLocalCredentialsFallback(
   return {};
 }
 
-function parseSsePayload(rawText: string): {
+export interface ParsedSsePayload {
   events: Array<{ event: string; data: unknown }>;
   text: string;
-} {
+  stderr?: string;
+  thread_id?: string;
+  exit_code?: number;
+  error?: string;
+}
+
+export function parseSsePayload(rawText: string): ParsedSsePayload {
   const events: Array<{ event: string; data: unknown }> = [];
   const textParts: string[] = [];
+  const stderrParts: string[] = [];
+  let threadId: string | undefined;
+  let exitCode: number | undefined;
+  let errorMessage: string | undefined;
   let eventName = "message";
   let dataLines: string[] = [];
 
   const flush = () => {
-    if (dataLines.length === 0) return;
+    if (dataLines.length === 0) {
+      eventName = "message";
+      return;
+    }
     const raw = dataLines.join("\n");
     let parsed: unknown = raw;
     try {
@@ -736,12 +861,59 @@ function parseSsePayload(rawText: string): {
     }
     events.push({ event: eventName, data: parsed });
     if (typeof parsed === "string") {
-      textParts.push(parsed);
+      if (eventName === "stderr") {
+        stderrParts.push(parsed);
+      } else if (eventName === "error") {
+        if (!errorMessage && parsed.trim().length > 0) {
+          errorMessage = parsed.trim();
+        }
+      } else if (eventName !== "exit") {
+        textParts.push(parsed);
+      }
     } else if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       const obj = parsed as Record<string, unknown>;
-      if (typeof obj.delta === "string") textParts.push(obj.delta);
-      else if (typeof obj.text === "string") textParts.push(obj.text);
-      else if (typeof obj.content === "string") textParts.push(obj.content);
+      if (threadId === undefined && typeof obj.thread_id === "string" && obj.thread_id.length > 0) {
+        threadId = obj.thread_id;
+      }
+      if (typeof obj.delta === "string") {
+        textParts.push(obj.delta);
+      } else if (typeof obj.text === "string") {
+        textParts.push(obj.text);
+      } else if (typeof obj.content === "string") {
+        textParts.push(obj.content);
+      } else if (typeof obj.stdout === "string") {
+        textParts.push(obj.stdout);
+      } else if (eventName === "stdout" && typeof obj.data === "string") {
+        textParts.push(obj.data);
+      } else if (eventName === "stderr" && typeof obj.data === "string") {
+        stderrParts.push(obj.data);
+      } else if (eventName === "error") {
+        const candidate =
+          typeof obj.message === "string"
+            ? obj.message
+            : typeof obj.error === "string"
+              ? obj.error
+              : typeof obj.data === "string"
+                ? obj.data
+                : undefined;
+        if (!errorMessage && candidate && candidate.trim().length > 0) {
+          errorMessage = candidate.trim();
+        }
+      }
+
+      if (eventName === "exit" || obj.done === true) {
+        if (typeof obj.exit_code === "number" && Number.isFinite(obj.exit_code)) {
+          exitCode = obj.exit_code;
+          if (
+            obj.exit_code !== 0 &&
+            !errorMessage &&
+            typeof obj.data === "string" &&
+            obj.data.trim().length > 0
+          ) {
+            errorMessage = obj.data.trim();
+          }
+        }
+      }
     }
     eventName = "message";
     dataLines = [];
@@ -757,12 +929,21 @@ function parseSsePayload(rawText: string): {
     const field = idx === -1 ? line : line.slice(0, idx);
     let val = idx === -1 ? "" : line.slice(idx + 1);
     if (val.startsWith(" ")) val = val.slice(1);
-    if (field === "event") eventName = val || "message";
+    if (field === "event") eventName = val.trim() || "message";
     else if (field === "data") dataLines.push(val);
   }
   flush();
 
-  return { events, text: textParts.join("") };
+  const stderr = stderrParts.join("");
+  const payload: ParsedSsePayload = {
+    events,
+    text: textParts.join(""),
+  };
+  if (stderr.length > 0) payload.stderr = stderr;
+  if (threadId !== undefined) payload.thread_id = threadId;
+  if (exitCode !== undefined) payload.exit_code = exitCode;
+  if (errorMessage !== undefined) payload.error = errorMessage;
+  return payload;
 }
 
 function jsonTextResult(payload: unknown): McpCallToolResult {
@@ -990,20 +1171,6 @@ export class Ring0McpServer {
         } else {
           let effectiveArgs = toolArgs;
           if (this.pinnedSandbox) {
-            if (
-              toolName === "ring0_rewind_sandbox" &&
-              typeof toolArgs.fork_name === "string" &&
-              toolArgs.fork_name.trim().length > 0
-            ) {
-              return {
-                jsonrpc: "2.0",
-                id,
-                error: {
-                  code: -32602,
-                  message: `Sandbox scope violation: branching via fork_name is not allowed when pinned to '${this.pinnedSandbox}'`,
-                },
-              };
-            }
             const supplied = toolArgs.sandbox_id;
             if (supplied === undefined || supplied === null) {
               effectiveArgs = { ...toolArgs, sandbox_id: this.pinnedSandbox };
@@ -1014,6 +1181,17 @@ export class Ring0McpServer {
                 error: {
                   code: -32602,
                   message: `Sandbox scope violation: MCP server is pinned to sandbox '${this.pinnedSandbox}'`,
+                },
+              };
+            }
+            const pinnedViolation = await this._checkPinnedSandboxViolation(toolName, effectiveArgs);
+            if (pinnedViolation) {
+              return {
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32602,
+                  message: pinnedViolation,
                 },
               };
             }
@@ -1082,7 +1260,16 @@ export class Ring0McpServer {
     };
   }
 
-  private _restrictedOperatorArgError(name: string, argument: string): McpCallToolResult {
+  private _restrictedOperatorArgError(
+    name: string,
+    argument: string,
+    reason?: string,
+  ): McpCallToolResult {
+    const why =
+      reason ??
+      (name === "ring0_update_sandbox"
+        ? "so agents cannot relax compute cost caps or lifecycle limits"
+        : "so derived sandboxes inherit their source policy");
     return {
       content: [
         {
@@ -1092,7 +1279,7 @@ export class Ring0McpServer {
               error: "operator_tool_restricted",
               tool: name,
               argument,
-              message: `Argument '${argument}' on '${name}' is disabled when using ambient CLI credentials (~/.config/ring0/credentials.json) so derived sandboxes inherit their source policy. Pass a dedicated scoped RING0_API_KEY (or --api-key), or explicitly opt in with --allow-admin-tools (or RING0_MCP_ALLOW_ADMIN_TOOLS=1 / allowAdminTools: true).`,
+              message: `Argument '${argument}' on '${name}' is disabled when using ambient CLI credentials (~/.config/ring0/credentials.json) ${why}. Pass a dedicated scoped RING0_API_KEY (or --api-key), or explicitly opt in with --allow-admin-tools (or RING0_MCP_ALLOW_ADMIN_TOOLS=1 / allowAdminTools: true).`,
             },
             null,
             2,
@@ -1103,6 +1290,59 @@ export class Ring0McpServer {
     };
   }
 
+  private async _checkPinnedSandboxViolation(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<string | undefined> {
+    const pinned = this.pinnedSandbox;
+    if (!pinned) return undefined;
+
+    if (
+      toolName === "ring0_rewind_sandbox" &&
+      typeof args.fork_name === "string" &&
+      args.fork_name.trim().length > 0
+    ) {
+      return `Sandbox scope violation: branching via fork_name is not allowed when pinned to '${pinned}'`;
+    }
+
+    const restrictedArgs = PINNED_SANDBOX_RESTRICTED_ARGS[toolName];
+    if (restrictedArgs) {
+      for (const argName of restrictedArgs) {
+        if (Object.prototype.hasOwnProperty.call(args, argName) && args[argName] !== undefined) {
+          return `Sandbox scope violation: argument '${argName}' on '${toolName}' is not allowed when pinned to '${pinned}'`;
+        }
+      }
+    }
+
+    if (
+      toolName === "ring0_update_sandbox" &&
+      typeof args.ttl_action === "string" &&
+      args.ttl_action.trim().toLowerCase() === "destroy"
+    ) {
+      return `Sandbox scope violation: setting ttl_action='destroy' on 'ring0_update_sandbox' is not allowed when pinned to '${pinned}'`;
+    }
+
+    if (toolName === "ring0_stop_sandbox") {
+      try {
+        const sbx = await this._rawRequest<unknown>(
+          "GET",
+          `/sandboxes/${encodeURIComponent(pinned)}`,
+          { responseType: "json" },
+        );
+        if (!isPlainObject(sbx)) {
+          return `Sandbox scope violation: unable to verify whether pinned sandbox '${pinned}' is ephemeral before stopping`;
+        }
+        if (sbx.ephemeral === true) {
+          return `Sandbox scope violation: stopping ephemeral pinned sandbox '${pinned}' is not allowed because it destroys the sandbox`;
+        }
+      } catch {
+        return `Sandbox scope violation: unable to verify whether pinned sandbox '${pinned}' is ephemeral before stopping`;
+      }
+    }
+
+    return undefined;
+  }
+
   private _findRestrictedOperatorArg(
     entry: CatalogToolEntry,
     args: Record<string, unknown>,
@@ -1110,7 +1350,11 @@ export class Ring0McpServer {
     const derivedRestricted = RESTRICTED_DERIVED_VM_POLICY_ARGS[entry.name];
     if (derivedRestricted) {
       for (const argName of derivedRestricted) {
-        if (args[argName] !== undefined && args[argName] !== null) {
+        if (
+          Object.prototype.hasOwnProperty.call(args, argName) &&
+          args[argName] !== undefined &&
+          (args[argName] !== null || entry.name === "ring0_update_sandbox")
+        ) {
           return argName;
         }
       }
@@ -1160,6 +1404,138 @@ export class Ring0McpServer {
     return undefined;
   }
 
+  private async _checkAmbientSnapshotSourceRestriction(
+    entry: CatalogToolEntry,
+    args: Record<string, unknown>,
+  ): Promise<McpCallToolResult | undefined> {
+    const snapshotRefs: Array<{
+      argName: string;
+      snapshotId: string;
+      expectedSandboxId?: string;
+    }> = [];
+
+    if (entry.name === "ring0_recover_sandbox") {
+      const snapshotId = typeof args.snapshot_id === "string" ? args.snapshot_id.trim() : "";
+      const sandboxId = typeof args.sandbox_id === "string" ? args.sandbox_id.trim() : "";
+      if (snapshotId) {
+        snapshotRefs.push({
+          argName: "snapshot_id",
+          snapshotId,
+          expectedSandboxId: sandboxId || undefined,
+        });
+      }
+    } else if (RESTRICTED_SNAPSHOT_POLICY_TOOLS.has(entry.name)) {
+      const snapshotId = typeof args.from_snapshot === "string" ? args.from_snapshot.trim() : "";
+      if (snapshotId) {
+        snapshotRefs.push({ argName: "from_snapshot", snapshotId });
+      }
+    } else if (entry.name === "ring0_create_stack" && Array.isArray(args.services)) {
+      for (const svc of args.services) {
+        if (isPlainObject(svc) && typeof svc.from_snapshot === "string") {
+          const snapshotId = svc.from_snapshot.trim();
+          if (snapshotId) {
+            snapshotRefs.push({ argName: "services[].from_snapshot", snapshotId });
+          }
+        }
+      }
+    }
+
+    if (snapshotRefs.length === 0) {
+      return undefined;
+    }
+
+    let rawSnapshots: unknown;
+    try {
+      rawSnapshots = await this._rawRequest<unknown>("GET", "/snapshots", {
+        responseType: "json",
+      });
+    } catch {
+      return this._restrictedOperatorArgError(
+        entry.name,
+        snapshotRefs[0].argName,
+        "because the snapshot's source sandbox could not be verified as active",
+      );
+    }
+
+    if (!Array.isArray(rawSnapshots)) {
+      return this._restrictedOperatorArgError(
+        entry.name,
+        snapshotRefs[0].argName,
+        "because the snapshot's source sandbox could not be verified as active",
+      );
+    }
+
+    const snapshotById = new Map<string, Record<string, unknown>>();
+    for (const item of rawSnapshots) {
+      if (isPlainObject(item) && typeof item.snapshot_id === "string") {
+        snapshotById.set(item.snapshot_id, item);
+      }
+    }
+
+    const verifiedSandboxes = new Map<string, boolean>();
+    for (const ref of snapshotRefs) {
+      const snapRecord = snapshotById.get(ref.snapshotId);
+      if (!snapRecord) {
+        return this._restrictedOperatorArgError(
+          entry.name,
+          ref.argName,
+          "because the snapshot's source sandbox could not be verified as active",
+        );
+      }
+      const sourceSandboxId =
+        typeof snapRecord.sandbox_id === "string" ? snapRecord.sandbox_id.trim() : "";
+      if (!sourceSandboxId) {
+        return this._restrictedOperatorArgError(
+          entry.name,
+          ref.argName,
+          "because the snapshot has no active source sandbox record to inherit policy from",
+        );
+      }
+      if (ref.expectedSandboxId && sourceSandboxId !== ref.expectedSandboxId) {
+        return this._restrictedOperatorArgError(
+          entry.name,
+          ref.argName,
+          "because the snapshot does not match the target sandbox record",
+        );
+      }
+      let safeSourceSandboxId: string;
+      try {
+        safeSourceSandboxId = validatePathSegment("sandbox_id", sourceSandboxId);
+      } catch {
+        return this._restrictedOperatorArgError(
+          entry.name,
+          ref.argName,
+          "because the snapshot's source sandbox identifier is invalid",
+        );
+      }
+      if (!verifiedSandboxes.has(safeSourceSandboxId)) {
+        try {
+          const sourceSandbox = await this._rawRequest<unknown>(
+            "GET",
+            `/sandboxes/${encodeURIComponent(safeSourceSandboxId)}`,
+            { responseType: "json" },
+          );
+          const exists =
+            isPlainObject(sourceSandbox) &&
+            typeof sourceSandbox.id === "string" &&
+            sourceSandbox.id.trim().length > 0;
+          verifiedSandboxes.set(safeSourceSandboxId, exists);
+        } catch {
+          verifiedSandboxes.set(safeSourceSandboxId, false);
+        }
+      }
+      if (!verifiedSandboxes.get(safeSourceSandboxId)) {
+        return this._restrictedOperatorArgError(
+          entry.name,
+          ref.argName,
+          "because the snapshot's source sandbox no longer exists and policy inheritance cannot be guaranteed",
+        );
+      }
+    }
+
+    return undefined;
+  }
+
   private async _callTool(
     name: string,
     args: Record<string, unknown>,
@@ -1179,12 +1555,21 @@ export class Ring0McpServer {
         }
       }
       validateArguments(entry, args);
+      if (this._restrictOperatorTools) {
+        const snapshotRestriction = await this._checkAmbientSnapshotSourceRestriction(entry, args);
+        if (snapshotRestriction) {
+          return snapshotRestriction;
+        }
+      }
 
       const consumed = new Set<string>();
       const pathValues: Record<string, string> = {};
       let resolvedPath = entry.http.path;
       for (const [placeholder, argKey] of Object.entries(entry.http.pathParams)) {
-        const strVal = validatePathSegment(argKey, args[argKey]);
+        const strVal =
+          argKey === "snapshot_id" || placeholder === "snapshot_id"
+            ? validateSnapshotId(argKey, args[argKey])
+            : validatePathSegment(argKey, args[argKey]);
         pathValues[argKey] = strVal;
         consumed.add(argKey);
         resolvedPath = resolvedPath.replace(`{${placeholder}}`, encodeURIComponent(strVal));
@@ -1201,6 +1586,25 @@ export class Ring0McpServer {
             hasQuery = true;
           }
         }
+      }
+      if (entry.name === "ring0_read_run_output") {
+        const requestedFollow = query.follow === true;
+        delete query.follow;
+        if (requestedFollow) {
+          const existingWait =
+            typeof query.wait_ms === "number" &&
+            Number.isFinite(query.wait_ms) &&
+            query.wait_ms > 0
+              ? Math.min(Math.trunc(query.wait_ms), MAX_RUN_OUTPUT_LONG_POLL_WAIT_MS)
+              : MAX_RUN_OUTPUT_LONG_POLL_WAIT_MS;
+          query.wait_ms = existingWait;
+        } else if (typeof query.wait_ms === "number" && Number.isFinite(query.wait_ms)) {
+          query.wait_ms = Math.min(
+            Math.max(0, Math.trunc(query.wait_ms)),
+            MAX_RUN_OUTPUT_LONG_POLL_WAIT_MS,
+          );
+        }
+        hasQuery = Object.keys(query).length > 0;
       }
 
       const headers: Record<string, string> = {};
@@ -1231,7 +1635,13 @@ export class Ring0McpServer {
         } else {
           const payload: Record<string, unknown> = {};
           for (const [argKey, val] of Object.entries(args)) {
-            if (consumed.has(argKey) || val === undefined || val === null) continue;
+            if (consumed.has(argKey) || val === undefined) continue;
+            if (val === null) {
+              const propSchema = entry.inputSchema.properties[argKey] as PropertySchema | undefined;
+              const allowsNull =
+                Array.isArray(propSchema?.type) && propSchema.type.includes("null");
+              if (!allowsNull) continue;
+            }
             const wireKey = entry.http.bodyFields[argKey] ?? argKey;
             payload[wireKey] = val;
           }
@@ -1253,12 +1663,15 @@ export class Ring0McpServer {
           timeoutMs,
         });
         const rawText = await resp.text();
-        const scrubbedSse = scrubMcpOutputValue(
-          parseSsePayload(rawText),
-          bearerToken,
-          scrubSensitiveKeys,
-        );
-        return jsonTextResult(scrubbedSse);
+        const parsedSse = parseSsePayload(rawText);
+        const isError =
+          parsedSse.error !== undefined ||
+          (parsedSse.exit_code !== undefined && parsedSse.exit_code !== 0);
+        const scrubbedSse = scrubMcpOutputValue(parsedSse, bearerToken, scrubSensitiveKeys);
+        return {
+          content: [{ type: "text", text: JSON.stringify(scrubbedSse, null, 2) }],
+          isError,
+        };
       }
 
       const data = await this._rawRequest<unknown>(entry.http.method, resolvedPath, {

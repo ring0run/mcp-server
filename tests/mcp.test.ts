@@ -11,15 +11,18 @@ import { parseCliArgs } from "../src/cli.js";
 import {
   CORE_TOOLSET_TOOLS,
   IMPLEMENTED_HTTP_SPEC_KEYS,
+  PINNED_SANDBOX_RESTRICTED_ARGS,
   RESTRICTED_DERIVED_VM_POLICY_ARGS,
   RESTRICTED_OPERATOR_TOOLS,
   Ring0McpServer,
   TOOL_DEFAULT_TIMEOUT_MS,
   isAgentToolPrivilege,
+  parseSsePayload,
   readLocalCredentialsFallback,
   resolveToolTimeoutMs,
   scrubMcpOutputValue,
   validatePathSegment,
+  validateSnapshotId,
 } from "../src/server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -3622,10 +3625,14 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       rawRequest: async (_method: string, apiPath: string, opts?: { timeoutMs?: number }) => {
         recordedTimeouts.push({ path: apiPath, timeoutMs: opts?.timeoutMs });
         if (apiPath.endsWith("/prompt")) {
-          return new Response('event: message\ndata: {"text":"hi"}\n\n', {
-            status: 200,
-            headers: { "content-type": "text/event-stream" },
-          });
+          return new Response(
+            'event: stdout\ndata: {"data":"hi","exit_code":0,"done":false,"duration_ms":10,"thread_id":"thr-1"}\n\n' +
+              'event: exit\ndata: {"data":"","exit_code":0,"done":true,"duration_ms":12}\n\n',
+            {
+              status: 200,
+              headers: { "content-type": "text/event-stream" },
+            },
+          );
         }
         return { ok: true, id: "sbx-timeout-1" };
       },
@@ -3773,5 +3780,695 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       const proc = spawnSync(process.execPath, [BIN_PATH, ...badArgv], { encoding: "utf8" });
       assert.notEqual(proc.status, 0, `CLI should exit non-zero for ${JSON.stringify(badArgv)}`);
     }
+  });
+
+  it("blocks booting or recovering from a deleted source sandbox snapshot under ambient CLI credentials", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ring0-mcp-snap-guard-"));
+    const prevConfigDir = process.env.RING0_CONFIG_DIR;
+    const prevApiKey = process.env.RING0_API_KEY;
+    const prevApiUrl = process.env.RING0_API_URL;
+    const prevAllowAdmin = process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+
+    const liveSandboxes = new Map<string, Record<string, unknown>>([
+      ["sbx-live", { id: "sbx-live", name: "live-parent", state: "running" }],
+    ]);
+    const snapshots = [
+      {
+        snapshot_id: "ring0/user-snapshots/sbx-live@manual",
+        org_id: "org-1",
+        sandbox_id: "sbx-live",
+        label: "manual",
+      },
+      {
+        snapshot_id: "ring0/user-snapshots/sbx-gone@manual",
+        org_id: "org-1",
+        sandbox_id: "sbx-gone",
+        label: "manual",
+      },
+      {
+        snapshot_id: "ring0/user-snapshots/sbx-orphan@manual",
+        org_id: "org-1",
+        sandbox_id: "",
+        label: "manual",
+      },
+    ];
+    const mutationsSeen: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
+
+    const snapServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+        const method = req.method ?? "GET";
+        const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        const send = (status: number, data: unknown) => {
+          const str = JSON.stringify(data);
+          res.writeHead(status, {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(str),
+          });
+          res.end(str);
+        };
+
+        if (method === "GET" && pathname === "/api/v1/snapshots") {
+          send(200, snapshots);
+          return;
+        }
+        const sbxMatch = pathname.match(/^\/api\/v1\/sandboxes\/([^/]+)$/);
+        if (method === "GET" && sbxMatch) {
+          const found = liveSandboxes.get(decodeURIComponent(sbxMatch[1]));
+          if (!found) {
+            send(404, { error: "not_found", message: "sandbox not found" });
+            return;
+          }
+          send(200, found);
+          return;
+        }
+        if (method === "DELETE" && sbxMatch) {
+          liveSandboxes.delete(decodeURIComponent(sbxMatch[1]));
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        mutationsSeen.push({ method, path: pathname, body });
+        if (method === "POST" && pathname === "/api/v1/sandboxes") {
+          send(201, { id: "sbx-from-live-snap", state: "running" });
+          return;
+        }
+        if (method === "PUT" && pathname.startsWith("/api/v1/sandboxes/named/")) {
+          send(201, { sandbox: { id: "sbx-named-snap", state: "running" }, created: true, woken: false });
+          return;
+        }
+        if (method === "POST" && pathname === "/api/v1/evals") {
+          send(201, { eval: { id: "eval-snap-1", status: "running" } });
+          return;
+        }
+        if (method === "POST" && pathname === "/api/v1/stacks") {
+          send(201, { id: "stack-snap-1", status: "running" });
+          return;
+        }
+        if (method === "POST" && pathname.endsWith("/recover")) {
+          send(201, { id: "sbx-recovered", state: "running" });
+          return;
+        }
+        send(404, { error: "not_found", message: `unhandled ${method} ${pathname}` });
+      });
+    });
+
+    await new Promise<void>((resolve) => snapServer.listen(0, "127.0.0.1", () => resolve()));
+    const snapBaseUrl = `http://127.0.0.1:${(snapServer.address() as AddressInfo).port}`;
+
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, "credentials.json"),
+        JSON.stringify({
+          version: 1,
+          profiles: { [snapBaseUrl]: { api_key: VALID_KEY } },
+        }),
+      );
+      process.env.RING0_CONFIG_DIR = tmpDir;
+      process.env.RING0_API_KEY = "";
+      process.env.RING0_API_URL = "";
+      delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+
+      const guarded = new Ring0McpServer({});
+      assert.equal(guarded.usedFallbackCredentials, true);
+
+      // 1. Deleted source sandbox snapshot is blocked across create, named create, eval, stack, and recover
+      for (const [reqId, toolName, toolArgs] of [
+        [1, "ring0_create_sandbox", { name: "bypass-1", from_snapshot: "ring0/user-snapshots/sbx-gone@manual" }],
+        [2, "ring0_get_or_create_named_sandbox", { name: "bypass-2", from_snapshot: "ring0/user-snapshots/sbx-gone@manual" }],
+        [3, "ring0_create_eval", { name: "bypass-3", tasks: [{ command: "id" }], from_snapshot: "ring0/user-snapshots/sbx-gone@manual" }],
+        [4, "ring0_create_stack", { name: "bypass-4", services: [{ name: "svc", from_snapshot: "ring0/user-snapshots/sbx-gone@manual" }] }],
+        [5, "ring0_recover_sandbox", { sandbox_id: "sbx-gone", snapshot_id: "ring0/user-snapshots/sbx-gone@manual" }],
+        // Unattributed/orphaned snapshot (empty sandbox_id after deletion) is also blocked
+        [6, "ring0_create_sandbox", { name: "bypass-orphan", from_snapshot: "ring0/user-snapshots/sbx-orphan@manual" }],
+        // Unknown snapshot fails closed
+        [7, "ring0_create_sandbox", { name: "bypass-unknown", from_snapshot: "ring0/user-snapshots/unknown@manual" }],
+      ] as const) {
+        const resp = await guarded.handleMessage({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name: toolName, arguments: toolArgs },
+        });
+        const res = resp?.result as { isError: boolean; content: Array<{ text: string }> };
+        assert.equal(res.isError, true, `${toolName} must block deleted/unverified snapshot source`);
+        const parsed = JSON.parse(res.content[0].text) as { error: string; argument?: string };
+        assert.equal(parsed.error, "operator_tool_restricted");
+        assert.ok(parsed.argument);
+      }
+      assert.equal(mutationsSeen.length, 0, "blocked snapshot boots must never hit mutating endpoints");
+
+      // 2. Snapshot whose source sandbox is STILL active succeeds without policy override
+      const okCreate = await guarded.handleMessage({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: {
+          name: "ring0_create_sandbox",
+          arguments: { name: "child-from-live", from_snapshot: "ring0/user-snapshots/sbx-live@manual" },
+        },
+      });
+      assert.equal((okCreate?.result as { isError: boolean }).isError, false);
+
+      const okRecover = await guarded.handleMessage({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "ring0_recover_sandbox",
+          arguments: { sandbox_id: "sbx-live", snapshot_id: "ring0/user-snapshots/sbx-live@manual" },
+        },
+      });
+      assert.equal((okRecover?.result as { isError: boolean }).isError, false);
+
+      // 3. Once the source sandbox is destroyed, booting or recovering from its snapshot is immediately blocked
+      await guarded.handleMessage({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: { name: "ring0_destroy_sandbox", arguments: { sandbox_id: "sbx-live" } },
+      });
+      const afterDestroy = await guarded.handleMessage({
+        jsonrpc: "2.0",
+        id: 23,
+        method: "tools/call",
+        params: {
+          name: "ring0_create_sandbox",
+          arguments: { name: "post-destroy-bypass", from_snapshot: "ring0/user-snapshots/sbx-live@manual" },
+        },
+      });
+      const afterDestroyRes = afterDestroy?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(afterDestroyRes.isError, true);
+      assert.equal(JSON.parse(afterDestroyRes.content[0].text).error, "operator_tool_restricted");
+
+      // 4. Explicit allowAdminTools: true permits recovering a deleted sandbox's snapshot
+      const adminServer = new Ring0McpServer({ allowAdminTools: true });
+      const adminRecover = await adminServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 24,
+        method: "tools/call",
+        params: {
+          name: "ring0_recover_sandbox",
+          arguments: { sandbox_id: "sbx-gone", snapshot_id: "ring0/user-snapshots/sbx-gone@manual" },
+        },
+      });
+      assert.equal((adminRecover?.result as { isError: boolean }).isError, false);
+    } finally {
+      if (prevConfigDir === undefined) delete process.env.RING0_CONFIG_DIR;
+      else process.env.RING0_CONFIG_DIR = prevConfigDir;
+      if (prevApiKey === undefined) delete process.env.RING0_API_KEY;
+      else process.env.RING0_API_KEY = prevApiKey;
+      if (prevApiUrl === undefined) delete process.env.RING0_API_URL;
+      else process.env.RING0_API_URL = prevApiUrl;
+      if (prevAllowAdmin === undefined) delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+      else process.env.RING0_MCP_ALLOW_ADMIN_TOOLS = prevAllowAdmin;
+      await new Promise<void>((resolve) => snapServer.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks compute cost cap and lifecycle limit relaxation under ambient credentials and prevents pinned sandbox destruction", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ring0-mcp-limits-pin-"));
+    const prevConfigDir = process.env.RING0_CONFIG_DIR;
+    const prevApiKey = process.env.RING0_API_KEY;
+    const prevApiUrl = process.env.RING0_API_URL;
+    const prevAllowAdmin = process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+
+    const patchCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
+    const hibernateCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
+    const stopCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
+    const sandboxesById = new Map<string, Record<string, unknown>>([
+      ["sbx-persist", { id: "sbx-persist", name: "persist", state: "running", ephemeral: false }],
+      ["sbx-ephem", { id: "sbx-ephem", name: "ephem", state: "running", ephemeral: true }],
+    ]);
+
+    const limitServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+        const method = req.method ?? "GET";
+        const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+        const send = (status: number, data: unknown) => {
+          const str = JSON.stringify(data);
+          res.writeHead(status, {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(str),
+          });
+          res.end(str);
+        };
+
+        const m = pathname.match(/^\/api\/v1\/sandboxes\/([^/]+)(?:\/(.*))?$/);
+        if (m) {
+          const [, id, rest = ""] = m;
+          const sbx = sandboxesById.get(id);
+          if (!sbx) {
+            send(404, { error: "not_found", message: "sandbox not found" });
+            return;
+          }
+          if (method === "GET" && rest === "") {
+            send(200, sbx);
+            return;
+          }
+          if (method === "PATCH" && rest === "") {
+            patchCalls.push({ id, body });
+            send(200, { ...sbx, ...body });
+            return;
+          }
+          if (method === "POST" && rest === "hibernate") {
+            hibernateCalls.push({ id, body });
+            send(200, { sandbox: { ...sbx, state: "hibernated" }, snapshot_id: "snap-h1" });
+            return;
+          }
+          if (method === "POST" && rest === "stop") {
+            stopCalls.push({ id, body });
+            send(200, { sandbox: { ...sbx, state: "stopped" }, snapshot_id: "", destroyed: Boolean(sbx.ephemeral) });
+            return;
+          }
+        }
+        send(404, { error: "not_found", message: `unhandled ${method} ${pathname}` });
+      });
+    });
+
+    await new Promise<void>((resolve) => limitServer.listen(0, "127.0.0.1", () => resolve()));
+    const limitBaseUrl = `http://127.0.0.1:${(limitServer.address() as AddressInfo).port}`;
+
+    try {
+      fs.writeFileSync(
+        path.join(tmpDir, "credentials.json"),
+        JSON.stringify({
+          version: 1,
+          profiles: { [limitBaseUrl]: { api_key: VALID_KEY } },
+        }),
+      );
+      process.env.RING0_CONFIG_DIR = tmpDir;
+      process.env.RING0_API_KEY = "";
+      process.env.RING0_API_URL = "";
+      delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+
+      // 1. Ambient CLI credentials reject cost-cap & lifecycle limit arguments on ring0_update_sandbox
+      const ambient = new Ring0McpServer({});
+      const ambientUpdateDef = ambient.activeTools.find((t) => t.name === "ring0_update_sandbox");
+      assert.ok(ambientUpdateDef);
+      for (const arg of ["max_compute_cost_usd", "compute_cost_action", "hard_ttl_secs", "idle_hibernate_secs"]) {
+        assert.equal(arg in ambientUpdateDef.inputSchema.properties, false, `ambient schema must omit ${arg}`);
+      }
+
+      for (const [reqId, badArgs, expectedArg] of [
+        [1, { sandbox_id: "sbx-persist", max_compute_cost_usd: null }, "max_compute_cost_usd"],
+        [2, { sandbox_id: "sbx-persist", max_compute_cost_usd: 500 }, "max_compute_cost_usd"],
+        [3, { sandbox_id: "sbx-persist", compute_cost_action: "stop" }, "compute_cost_action"],
+        [4, { sandbox_id: "sbx-persist", hard_ttl_secs: 0 }, "hard_ttl_secs"],
+        [5, { sandbox_id: "sbx-persist", idle_hibernate_secs: 0 }, "idle_hibernate_secs"],
+      ] as const) {
+        const resp = await ambient.handleMessage({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name: "ring0_update_sandbox", arguments: badArgs },
+        });
+        const res = resp?.result as { isError: boolean; content: Array<{ text: string }> };
+        assert.equal(res.isError, true, `ambient ring0_update_sandbox must reject ${expectedArg}`);
+        const parsed = JSON.parse(res.content[0].text) as { error: string; argument?: string };
+        assert.equal(parsed.error, "operator_tool_restricted");
+        assert.equal(parsed.argument, expectedArg);
+      }
+      assert.equal(patchCalls.length, 0);
+
+      // Safe metadata updates still succeed under ambient credentials
+      const ambientRename = await ambient.handleMessage({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "ring0_update_sandbox", arguments: { sandbox_id: "sbx-persist", name: "renamed-ok" } },
+      });
+      assert.equal((ambientRename?.result as { isError: boolean }).isError, false);
+      assert.equal(patchCalls.length, 1);
+
+      // Explicit API key (unpinned) CAN clear or set max_compute_cost_usd cleanly
+      const explicitServer = new Ring0McpServer({ apiUrl: limitBaseUrl, apiKey: VALID_KEY });
+      const clearCapResp = await explicitServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "ring0_update_sandbox", arguments: { sandbox_id: "sbx-persist", max_compute_cost_usd: null } },
+      });
+      assert.equal((clearCapResp?.result as { isError: boolean }).isError, false);
+      assert.equal(patchCalls.at(-1)?.body.max_compute_cost_usd, null);
+
+      const setCapResp = await explicitServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "ring0_update_sandbox", arguments: { sandbox_id: "sbx-persist", max_compute_cost_usd: 12.5 } },
+      });
+      assert.equal((setCapResp?.result as { isError: boolean }).isError, false);
+      assert.equal(patchCalls.at(-1)?.body.max_compute_cost_usd, 12.5);
+
+      // 2. Pinned sandbox mode (even with explicit API key) blocks cost caps, TTL/sleep limits, and ttl_action='destroy'
+      const pinnedPersist = new Ring0McpServer({
+        apiUrl: limitBaseUrl,
+        apiKey: VALID_KEY,
+        sandbox: "sbx-persist",
+      });
+      const pinnedUpdateDef = pinnedPersist.activeTools.find((t) => t.name === "ring0_update_sandbox");
+      assert.ok(pinnedUpdateDef);
+      for (const arg of PINNED_SANDBOX_RESTRICTED_ARGS.ring0_update_sandbox) {
+        assert.equal(arg in pinnedUpdateDef.inputSchema.properties, false, `pinned schema must omit ${arg}`);
+      }
+      const ttlActionProp = pinnedUpdateDef.inputSchema.properties.ttl_action as { enum?: string[] };
+      assert.deepEqual(ttlActionProp.enum, ["stop", "hibernate"]);
+
+      const pinnedHibDef = pinnedPersist.activeTools.find((t) => t.name === "ring0_hibernate");
+      assert.ok(pinnedHibDef);
+      assert.equal("sleep_ttl_secs" in pinnedHibDef.inputSchema.properties, false);
+
+      const patchesBeforePinned = patchCalls.length;
+      for (const [reqId, badArgs] of [
+        [10, { max_compute_cost_usd: null }],
+        [11, { max_compute_cost_usd: 999 }],
+        [12, { compute_cost_action: "stop" }],
+        [13, { hard_ttl_secs: 0 }],
+        [14, { hard_ttl_secs: 60 }],
+        [15, { idle_hibernate_secs: 0 }],
+        [16, { sleep_ttl_secs: 60 }],
+        [17, { ttl_action: "destroy" }],
+      ] as const) {
+        const resp = await pinnedPersist.handleMessage({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name: "ring0_update_sandbox", arguments: badArgs },
+        });
+        assert.equal(resp?.error?.code, -32602, `pinned update must reject ${JSON.stringify(badArgs)}`);
+      }
+      assert.equal(patchCalls.length, patchesBeforePinned);
+
+      // Pinned ring0_hibernate rejects sleep_ttl_secs but allows normal hibernation
+      const pinnedHibBlocked = await pinnedPersist.handleMessage({
+        jsonrpc: "2.0",
+        id: 18,
+        method: "tools/call",
+        params: { name: "ring0_hibernate", arguments: { sleep_ttl_secs: 60 } },
+      });
+      assert.equal(pinnedHibBlocked?.error?.code, -32602);
+      assert.equal(hibernateCalls.length, 0);
+
+      const pinnedHibOk = await pinnedPersist.handleMessage({
+        jsonrpc: "2.0",
+        id: 19,
+        method: "tools/call",
+        params: { name: "ring0_hibernate", arguments: {} },
+      });
+      assert.equal(pinnedHibOk?.error, undefined);
+      assert.equal((pinnedHibOk?.result as { isError: boolean }).isError, false);
+      assert.equal(hibernateCalls.length, 1);
+
+      // Pinned persistent sandbox allows ring0_stop_sandbox
+      const pinnedStopPersistOk = await pinnedPersist.handleMessage({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "tools/call",
+        params: { name: "ring0_stop_sandbox", arguments: {} },
+      });
+      assert.equal(pinnedStopPersistOk?.error, undefined);
+      assert.equal((pinnedStopPersistOk?.result as { isError: boolean }).isError, false);
+      assert.equal(stopCalls.length, 1);
+
+      // 3. Pinned EPHEMERAL sandbox blocks ring0_stop_sandbox because stopping destroys it
+      const pinnedEphem = new Ring0McpServer({
+        apiUrl: limitBaseUrl,
+        apiKey: VALID_KEY,
+        sandbox: "sbx-ephem",
+      });
+      const pinnedStopEphemBlocked = await pinnedEphem.handleMessage({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: { name: "ring0_stop_sandbox", arguments: {} },
+      });
+      assert.equal(pinnedStopEphemBlocked?.error?.code, -32602);
+      assert.match(pinnedStopEphemBlocked?.error?.message ?? "", /ephemeral/i);
+      assert.equal(stopCalls.length, 1, "blocked ephemeral stop must never call POST /stop");
+
+      // Pinned unknown/unverifiable sandbox also fails closed on ring0_stop_sandbox
+      const pinnedMissing = new Ring0McpServer({
+        apiUrl: limitBaseUrl,
+        apiKey: VALID_KEY,
+        sandbox: "sbx-missing",
+      });
+      const pinnedStopMissing = await pinnedMissing.handleMessage({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: { name: "ring0_stop_sandbox", arguments: {} },
+      });
+      assert.equal(pinnedStopMissing?.error?.code, -32602);
+      assert.equal(stopCalls.length, 1);
+    } finally {
+      if (prevConfigDir === undefined) delete process.env.RING0_CONFIG_DIR;
+      else process.env.RING0_CONFIG_DIR = prevConfigDir;
+      if (prevApiKey === undefined) delete process.env.RING0_API_KEY;
+      else process.env.RING0_API_KEY = prevApiKey;
+      if (prevApiUrl === undefined) delete process.env.RING0_API_URL;
+      else process.env.RING0_API_URL = prevApiUrl;
+      if (prevAllowAdmin === undefined) delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+      else process.env.RING0_MCP_ALLOW_ADMIN_TOOLS = prevAllowAdmin;
+      await new Promise<void>((resolve) => limitServer.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows slash-delimited snapshot IDs on ring0_delete_snapshot while rejecting traversal and malformed IDs", async () => {
+    const slashId = "ring0/user-snapshots/sbx-abc@manual";
+    assert.equal(validateSnapshotId("snapshot_id", slashId), slashId);
+    for (const bad of [
+      "",
+      "   ",
+      "../etc/passwd",
+      "ring0/../secret",
+      "/leading/slash",
+      "trailing/slash/",
+      "ring0//double",
+      "ring0/snap?x=1",
+      "ring0/snap#frag",
+      "ring0/%2e%2e/x",
+      "ring0/snap\0bad",
+    ]) {
+      assert.throws(() => validateSnapshotId("snapshot_id", bad), `must reject snapshot_id=${JSON.stringify(bad)}`);
+    }
+
+    const recordedPaths: string[] = [];
+    const fakeClient = {
+      apiUrl: "https://api.ring0.test",
+      apiKey: VALID_KEY,
+      timeoutMs: 60_000,
+      rawRequest: async (method: string, apiPath: string) => {
+        recordedPaths.push(`${method} ${apiPath}`);
+        return undefined;
+      },
+    } as any;
+
+    const srv = new Ring0McpServer({ client: fakeClient });
+    const okResp = await srv.handleMessage({
+      jsonrpc: "2.0",
+      id: "del-snap-1",
+      method: "tools/call",
+      params: { name: "ring0_delete_snapshot", arguments: { snapshot_id: slashId } },
+    });
+    const okRes = okResp?.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.equal(okRes.isError, false);
+    assert.deepEqual(recordedPaths, [
+      `DELETE /snapshots/${encodeURIComponent(slashId)}`,
+    ]);
+
+    const badResp = await srv.handleMessage({
+      jsonrpc: "2.0",
+      id: "del-snap-bad",
+      method: "tools/call",
+      params: { name: "ring0_delete_snapshot", arguments: { snapshot_id: "ring0/../secret" } },
+    });
+    assert.equal((badResp?.result as { isError: boolean }).isError, true);
+    assert.equal(recordedPaths.length, 1);
+  });
+
+  it("translates follow=true on ring0_read_run_output to bounded wait_ms long poll instead of triggering SSE", async () => {
+    const seenUrls: string[] = [];
+    const runOutputServer = http.createServer((req, res) => {
+      const reqUrl = req.url ?? "/";
+      seenUrls.push(reqUrl);
+      const parsed = new URL(reqUrl, "http://127.0.0.1");
+      if (parsed.pathname === "/api/v1/sandboxes/sbx-1/runs/run-1/output") {
+        // Mirror production API: follow=true or Accept: text/event-stream switches to SSE.
+        const isFollow =
+          parsed.searchParams.get("follow") === "true" ||
+          String(req.headers.accept ?? "").includes("text/event-stream");
+        if (isFollow) {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.end(
+            'event: chunk\nid: 12\ndata: {"offset":0,"end_offset":12,"stream":"stdout","data":"all passing\\n"}\n\n' +
+              'event: done\nid: 12\ndata: {"run":{"run_id":"run-1","state":"exited","exit_code":0},"next_offset":12}\n\n',
+          );
+          return;
+        }
+        const payload = JSON.stringify({
+          run: { run_id: "run-1", sandbox_id: "sbx-1", state: "exited", exit_code: 0 },
+          chunks: [{ offset: 0, end_offset: 12, stream: "stdout", data: "all passing\n" }],
+          requested_offset: Number(parsed.searchParams.get("offset") ?? "0"),
+          next_offset: 12,
+          retained_from_offset: 0,
+          gap: null,
+          done: true,
+          observed_wait_ms: Number(parsed.searchParams.get("wait_ms") ?? "0"),
+        });
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+        });
+        res.end(payload);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => runOutputServer.listen(0, "127.0.0.1", () => resolve()));
+    const baseUrl = `http://127.0.0.1:${(runOutputServer.address() as AddressInfo).port}`;
+
+    try {
+      // Confirm the mock genuinely returns SSE when follow=true is sent directly
+      const rawSse = await fetch(`${baseUrl}/api/v1/sandboxes/sbx-1/runs/run-1/output?follow=true`);
+      assert.match(rawSse.headers.get("content-type") ?? "", /text\/event-stream/);
+      assert.match(await rawSse.text(), /^event: chunk/m);
+      seenUrls.length = 0;
+
+      const srv = new Ring0McpServer({ apiUrl: baseUrl, apiKey: VALID_KEY });
+
+      // 1. follow: true without wait_ms translates to wait_ms=15000 and omits follow
+      const followResp = await srv.handleMessage({
+        jsonrpc: "2.0",
+        id: "ro-1",
+        method: "tools/call",
+        params: {
+          name: "ring0_read_run_output",
+          arguments: { sandbox_id: "sbx-1", run_id: "run-1", offset: 0, follow: true },
+        },
+      });
+      const followRes = followResp?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(followRes.isError, false);
+      const followBody = JSON.parse(followRes.content[0].text) as Record<string, any>;
+      assert.equal(followBody.observed_wait_ms, 15000);
+      assert.equal(followBody.chunks[0].data, "all passing\n");
+      assert.equal(seenUrls[0].includes("follow="), false);
+      assert.equal(seenUrls[0].includes("wait_ms=15000"), true);
+
+      // 2. follow: true with explicit wait_ms respects caller wait_ms (clamped to 15000)
+      const boundedResp = await srv.handleMessage({
+        jsonrpc: "2.0",
+        id: "ro-2",
+        method: "tools/call",
+        params: {
+          name: "ring0_read_run_output",
+          arguments: { sandbox_id: "sbx-1", run_id: "run-1", follow: true, wait_ms: 4000 },
+        },
+      });
+      const boundedRes = boundedResp?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(boundedRes.isError, false);
+      assert.equal(JSON.parse(boundedRes.content[0].text).observed_wait_ms, 4000);
+      assert.equal(seenUrls[1].includes("follow="), false);
+
+      // 3. resolveToolTimeoutMs gives wait_ms + 15s headroom when client timeout is short
+      assert.equal(
+        resolveToolTimeoutMs(
+          { name: "ring0_read_run_output", http: { responseMode: "json" } },
+          { follow: true },
+          10_000,
+        ),
+        30_000,
+      );
+    } finally {
+      await new Promise<void>((resolve) => runOutputServer.close(() => resolve()));
+    }
+  });
+
+  it("extracts stdout text, stderr, thread_id, and exit_code from production SSE events on ring0_prompt_sandbox", async () => {
+    const okRaw =
+      'event: stdout\n' +
+      'data: {"data":"Hello ","exit_code":0,"done":false,"duration_ms":12,"thread_id":"thr_prod_1"}\n\n' +
+      'event: stdout\n' +
+      'data: {"data":"from agent\\n","exit_code":0,"done":false,"duration_ms":25}\n\n' +
+      'event: stderr\n' +
+      'data: {"data":"debug notice\\n","exit_code":0,"done":false,"duration_ms":30}\n\n' +
+      'event: exit\n' +
+      'data: {"data":"","exit_code":0,"done":true,"duration_ms":40}\n\n';
+
+    const parsedOk = parseSsePayload(okRaw);
+    assert.equal(parsedOk.text, "Hello from agent\n");
+    assert.equal(parsedOk.stderr, "debug notice\n");
+    assert.equal(parsedOk.thread_id, "thr_prod_1");
+    assert.equal(parsedOk.exit_code, 0);
+    assert.equal(parsedOk.error, undefined);
+    assert.equal(parsedOk.events.length, 4);
+
+    const errRaw =
+      'event: stdout\n' +
+      'data: {"data":"partial\\n","exit_code":0,"done":false,"duration_ms":10}\n\n' +
+      'event: stderr\n' +
+      'data: {"data":"agent crashed\\n","exit_code":0,"done":false,"duration_ms":15}\n\n' +
+      'event: exit\n' +
+      'data: {"data":"stream error: upstream unavailable","exit_code":-1,"done":true,"duration_ms":20}\n\n';
+
+    const parsedErr = parseSsePayload(errRaw);
+    assert.equal(parsedErr.text, "partial\n");
+    assert.equal(parsedErr.stderr, "agent crashed\n");
+    assert.equal(parsedErr.exit_code, -1);
+    assert.equal(parsedErr.error, "stream error: upstream unavailable");
+
+    // End-to-end ring0_prompt_sandbox call verifies aggregate text and error propagation
+    let turn = 0;
+    const fakeClient = {
+      apiUrl: "https://api.ring0.test",
+      apiKey: VALID_KEY,
+      timeoutMs: 60_000,
+      rawRequest: async () => {
+        turn += 1;
+        return new Response(turn === 1 ? okRaw : errRaw, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    } as any;
+
+    const srv = new Ring0McpServer({ client: fakeClient });
+    const promptOk = await srv.handleMessage({
+      jsonrpc: "2.0",
+      id: "prompt-ok",
+      method: "tools/call",
+      params: { name: "ring0_prompt_sandbox", arguments: { sandbox_id: "sbx-1", prompt: "hi" } },
+    });
+    const okRes = promptOk?.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.equal(okRes.isError, false);
+    const okPayload = JSON.parse(okRes.content[0].text) as Record<string, unknown>;
+    assert.equal(okPayload.text, "Hello from agent\n");
+    assert.equal(okPayload.stderr, "debug notice\n");
+    assert.equal(okPayload.thread_id, "thr_prod_1");
+    assert.equal(okPayload.exit_code, 0);
+
+    const promptErr = await srv.handleMessage({
+      jsonrpc: "2.0",
+      id: "prompt-err",
+      method: "tools/call",
+      params: { name: "ring0_prompt_sandbox", arguments: { sandbox_id: "sbx-1", prompt: "boom" } },
+    });
+    const errRes = promptErr?.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.equal(errRes.isError, true);
+    const errPayload = JSON.parse(errRes.content[0].text) as Record<string, unknown>;
+    assert.equal(errPayload.text, "partial\n");
+    assert.equal(errPayload.exit_code, -1);
+    assert.equal(errPayload.error, "stream error: upstream unavailable");
   });
 });
