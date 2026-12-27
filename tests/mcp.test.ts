@@ -724,6 +724,57 @@ function startMockApi(): Promise<MockApi> {
         send(200, { disconnected: true, vlan_id: "vlan-mcp-1" });
         return;
       }
+      if (method === "GET" && pathname === "/api/v1/vlans/vlan-mcp-1/grants") {
+        send(200, {
+          vlan_id: "vlan-mcp-1",
+          grants: [
+            {
+              id: "vgr-mcp-1",
+              org_id: "org-mcp",
+              vlan_id: "vlan-mcp-1",
+              source_sandbox_id: "sbx-api",
+              target_sandbox_id: "sbx-db",
+              target_vlan_ip: "10.200.0.11",
+              target_port: 5432,
+              protocol: "tcp",
+              wake_on_connect: true,
+              label: "postgres",
+              created_at: "2026-01-01T00:00:00Z",
+            },
+          ],
+        });
+        return;
+      }
+      if (method === "POST" && pathname === "/api/v1/vlans/vlan-mcp-1/grants") {
+        send(201, {
+          grant: {
+            id: "vgr-mcp-1",
+            org_id: "org-mcp",
+            vlan_id: "vlan-mcp-1",
+            source_sandbox_id: body.source_sandbox_id ?? null,
+            target_sandbox_id: body.target_sandbox_id,
+            target_vlan_ip: "10.200.0.11",
+            target_port: body.target_port,
+            protocol: body.protocol ?? "tcp",
+            wake_on_connect: body.wake_on_connect ?? true,
+            label: body.label ?? null,
+            created_at: "2026-01-01T00:00:00Z",
+          },
+          synced: true,
+          failed_sync_sandboxes: [],
+        });
+        return;
+      }
+      if (method === "DELETE" && pathname === "/api/v1/vlans/vlan-mcp-1/grants/vgr-mcp-1") {
+        send(200, {
+          deleted: true,
+          grant_id: "vgr-mcp-1",
+          vlan_id: "vlan-mcp-1",
+          synced: true,
+          failed_sync_sandboxes: [],
+        });
+        return;
+      }
       if (method === "POST" && pathname === "/api/v1/volumes") {
         send(201, {
           id: "vol-mcp-1",
@@ -1262,7 +1313,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 216 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 219 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -1283,7 +1334,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 216, `expected 216 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 219, `expected 219 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [
@@ -1349,6 +1400,9 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_get_vlan_tailscale",
       "ring0_configure_vlan_tailscale",
       "ring0_disconnect_vlan_tailscale",
+      "ring0_list_vlan_grants",
+      "ring0_create_vlan_grant",
+      "ring0_delete_vlan_grant",
       "ring0_update_volume",
       "ring0_resize_sandbox",
       "ring0_sandbox_right_sizing",
@@ -1820,6 +1874,26 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       (await callOk(317, "ring0_disconnect_vlan_tailscale", { vlan_id: "vlan-mcp-1" })).disconnected,
       true,
     );
+
+    // VLAN Wake-on-TCP Service Grants (3)
+    const createdGrant = await callOk(3171, "ring0_create_vlan_grant", {
+      vlan_id: "vlan-mcp-1",
+      source_sandbox_id: "sbx-api",
+      target_sandbox_id: "sbx-db",
+      target_port: 5432,
+      protocol: "tcp",
+      wake_on_connect: true,
+      label: "postgres",
+    });
+    assert.equal(createdGrant.grant.id, "vgr-mcp-1");
+    assert.equal(createdGrant.grant.target_port, 5432);
+    const listedGrants = await callOk(3172, "ring0_list_vlan_grants", { vlan_id: "vlan-mcp-1" });
+    assert.equal(listedGrants.grants.length, 1);
+    const deletedGrant = await callOk(3173, "ring0_delete_vlan_grant", {
+      vlan_id: "vlan-mcp-1",
+      grant_id: "vgr-mcp-1",
+    });
+    assert.equal(deletedGrant.deleted, true);
 
     // Tainted Volumes + PATCH /volumes/{id} + purge race
     const taintedVol = await callOk(318, "ring0_create_volume", {
@@ -2883,7 +2957,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     }
   });
 
-  it("enforces explicit privilege classification parity across all 216 tools.json entries (deny-by-default)", () => {
+  it("enforces explicit privilege classification parity across all 219 tools.json entries (deny-by-default)", () => {
     // 1. Deny-by-default helper only permits explicit "agent" privilege
     assert.equal(isAgentToolPrivilege({ privilege: "agent" }), true);
     assert.equal(isAgentToolPrivilege({ privilege: "operator" }), false);
@@ -2903,7 +2977,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
         http: { method: string; path: string };
       }>;
     };
-    assert.equal(catalogRaw.tools.length, 216);
+    assert.equal(catalogRaw.tools.length, 219);
 
     const byName = new Map<string, (typeof catalogRaw.tools)[number]>();
     const derivedRestricted = new Set<string>();
@@ -2983,6 +3057,8 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_detach_sandbox_vlan",
       "ring0_configure_vlan_tailscale",
       "ring0_disconnect_vlan_tailscale",
+      "ring0_create_vlan_grant",
+      "ring0_delete_vlan_grant",
       "ring0_update_volume",
       // Environment template mutations
       "ring0_create_environment",

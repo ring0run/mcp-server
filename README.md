@@ -1,6 +1,6 @@
 # `@ring0/mcp-server`
 
-Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **216 tools** at 100% parity with the Control Plane REST API and official SDKs.
+Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **219 tools** at 100% parity with the Control Plane REST API and official SDKs.
 
 MCP access requires a subscribed organization.
 
@@ -46,16 +46,16 @@ RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files
 RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --sandbox sbx-demo
 ```
 
-## Full API Parity (216 Tools Across 19 Toolsets)
+## Full API Parity (219 Tools Across 19 Toolsets)
 
-Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 216-tool catalog:
+Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 219-tool catalog:
 
 | Toolset | Tools | Capabilities |
 | :--- | :---: | :--- |
 | `sandboxes` | 32 | Create, atomic named get-or-create/get, list, inspect, update, resize, destroy, hibernate, wake (with optional disk-only reboot), keep-awake leases, lifecycle timeline, stop, live fork, recover, metrics, right-sizing advice, preview tokens, per-port preview auth policies, OIDC workload tokens, sync exec, schedules, and semantic checkpoints/rewind |
 | `files` | 2 | Read and write UTF-8 or base64 files directly over the out-of-band control channel |
 | `runs` | 7 | Disconnect-safe durable runs (`start`, `list`, `get`, blocking `wait`, cursor-resumable `read_run_output`, `cancel`) and multi-turn `prompt_sandbox` |
-| `network` | 23 | Safe YOLO egress policies, BYO upstream egress proxy connectivity checks, auto-tightening observations/lock/allow/relearn, doom-loop guardrails, VCR cassettes/flush, human approvals, private L3 VLANs, and host-side VLAN Tailscale peering |
+| `network` | 26 | Safe YOLO egress policies, BYO upstream egress proxy connectivity checks, auto-tightening observations/lock/allow/relearn, doom-loop guardrails, VCR cassettes/flush, human approvals, private L3 VLANs, per-port Wake-on-TCP VLAN service grants, and host-side VLAN Tailscale peering |
 | `desktop` | 9 | Virtual desktop lifecycle, 1080p PNG/WebP screenshots, mouse/keyboard input, MP4 recording, and managed Chromium browser |
 | `storage` | 9 | Disk snapshots and host-side copy-on-write base volumes with immutable revisions and tainted egress DLP settings |
 | `stacks` | 7 | Multi-service KVM stacks sharing an isolated private VLAN with joint hibernate, wake, and fork |
@@ -65,7 +65,7 @@ Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `
 | `evals` | 4 | Batch eval and benchmark runs with bounded concurrency, VCR replay, LLM spend caps, and crash freezing |
 | `procedures` | 26 | Governed Go procedures with Event-Bound Authority, offline simulation, operator review and rollback, runtime policies, kill switches, idempotent invocation, human approvals, and signed receipts |
 | `config` | 5 | Reusable sandbox environment profiles |
-| `secrets` | 5 | Encrypted org secrets vault (write/rotate/delete/metadata; plaintext never returned) |
+| `secrets` | 6 | Encrypted org secrets vault (typed secret engines, write/rotate/delete/metadata; plaintext never returned) and managed credential pack readiness discovery |
 | `access` | 16 | SSH keys, scoped/sandbox-pinned/auto-scoping API keys with grace-period rotation, reversible disable/enable, per-key usage telemetry, self-introspection, monotonic attenuation, and connected OAuth MCP app grants |
 | `automation` | 13 | HMAC-signed lifecycle webhooks, one-tap Slack interactive approvals, and org OpenTelemetry OTLP/HTTP trace export |
 | `orgs` | 5 | Multi-organization workspaces and active org switching |

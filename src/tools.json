@@ -7749,6 +7749,158 @@
       }
     },
     {
+      "name": "ring0_list_vlan_grants",
+      "toolset": "network",
+      "privilege": "agent",
+      "description": "List per-port Wake-on-TCP service grants configured on a private VLAN.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/vlans/{id}/grants",
+        "pathParams": {
+          "id": "vlan_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vlan_id": {
+            "type": "string",
+            "description": "Private VLAN ID or slug."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "vlan_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_create_vlan_grant",
+      "toolset": "network",
+      "privilege": "operator",
+      "description": "Create a per-port Wake-on-TCP service grant inside a private VLAN so authorized peers automatically wake a hibernated target sandbox on TCP connect.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/vlans/{id}/grants",
+        "pathParams": {
+          "id": "vlan_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {
+          "source_sandbox_id": "source_sandbox_id",
+          "target_sandbox_id": "target_sandbox_id",
+          "target_port": "target_port",
+          "protocol": "protocol",
+          "wake_on_connect": "wake_on_connect",
+          "label": "label"
+        },
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vlan_id": {
+            "type": "string",
+            "description": "Private VLAN ID or slug."
+          },
+          "source_sandbox_id": {
+            "type": "string",
+            "description": "Optional source sandbox ID in the same VLAN (omit to allow any peer in the VLAN)."
+          },
+          "target_sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID attached to this VLAN."
+          },
+          "target_port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Authorized TCP port on the target sandbox."
+          },
+          "protocol": {
+            "type": "string",
+            "enum": [
+              "tcp"
+            ],
+            "description": "Transport protocol (tcp)."
+          },
+          "wake_on_connect": {
+            "type": "boolean",
+            "description": "Wake the target sandbox automatically when an authorized peer connects (default true)."
+          },
+          "label": {
+            "type": "string",
+            "description": "Optional human-readable label for this service grant."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "vlan_id",
+          "target_sandbox_id",
+          "target_port"
+        ]
+      }
+    },
+    {
+      "name": "ring0_delete_vlan_grant",
+      "toolset": "network",
+      "privilege": "operator",
+      "description": "Revoke a per-port Wake-on-TCP service grant from a private VLAN.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/vlans/{id}/grants/{grant_id}",
+        "pathParams": {
+          "id": "vlan_id",
+          "grant_id": "grant_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "vlan_id": {
+            "type": "string",
+            "description": "Private VLAN ID or slug."
+          },
+          "grant_id": {
+            "type": "string",
+            "description": "VLAN service grant ID to revoke."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "vlan_id",
+          "grant_id"
+        ]
+      }
+    },
+    {
       "name": "ring0_list_templates",
       "toolset": "templates",
       "privilege": "agent",
