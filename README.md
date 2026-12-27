@@ -1,6 +1,6 @@
 # `@ring0/mcp-server`
 
-Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **215 tools** at 100% parity with the Control Plane REST API and official SDKs.
+Model Context Protocol (MCP) server for [`ring0.run`](https://ring0.run) bare-metal Linux microVMs, exposing **216 tools** at 100% parity with the Control Plane REST API and official SDKs.
 
 MCP access requires a subscribed organization.
 
@@ -46,9 +46,9 @@ RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files
 RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --sandbox sbx-demo
 ```
 
-## Full API Parity (215 Tools Across 19 Toolsets)
+## Full API Parity (216 Tools Across 19 Toolsets)
 
-Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 215-tool catalog:
+Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 216-tool catalog:
 
 | Toolset | Tools | Capabilities |
 | :--- | :---: | :--- |

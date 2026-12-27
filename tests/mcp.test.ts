@@ -1262,7 +1262,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 215 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 216 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -1283,7 +1283,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 215, `expected 215 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 216, `expected 216 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [
@@ -2883,7 +2883,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     }
   });
 
-  it("enforces explicit privilege classification parity across all 215 tools.json entries (deny-by-default)", () => {
+  it("enforces explicit privilege classification parity across all 216 tools.json entries (deny-by-default)", () => {
     // 1. Deny-by-default helper only permits explicit "agent" privilege
     assert.equal(isAgentToolPrivilege({ privilege: "agent" }), true);
     assert.equal(isAgentToolPrivilege({ privilege: "operator" }), false);
@@ -2903,7 +2903,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
         http: { method: string; path: string };
       }>;
     };
-    assert.equal(catalogRaw.tools.length, 215);
+    assert.equal(catalogRaw.tools.length, 216);
 
     const byName = new Map<string, (typeof catalogRaw.tools)[number]>();
     const derivedRestricted = new Set<string>();

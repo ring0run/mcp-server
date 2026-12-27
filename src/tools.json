@@ -131,6 +131,13 @@
             },
             "description": "Optional org vault secrets to attach server-side at boot (secret name string or {name, env?, header?, domains?}). Mints random 256-bit guest placeholders, injects env vars, and binds host-RAM egress rules."
           },
+          "credential_packs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional managed credential packs (for example github:ro, github:rw, github:ro:owner/repo, npm, npm:ro, npm:rw, oci, oci:ro:ghcr.io, oci:rw:ghcr.io). Injects opaque guest placeholders and binds host-enforced egress and read/write rules."
+          },
           "secret_files": {
             "type": "array",
             "items": {
@@ -319,6 +326,13 @@
               "type": "string"
             },
             "description": "Environment variables injected at boot."
+          },
+          "credential_packs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional managed credential packs (github:ro|rw, npm, oci)."
           },
           "secret_files": {
             "type": "array",
@@ -4437,6 +4451,32 @@
       }
     },
     {
+      "name": "ring0_list_credential_packs",
+      "toolset": "secrets",
+      "privilege": "agent",
+      "description": "Discover available managed credential packs (github, npm, oci) and their readiness and backing credential source for the organization.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/credential-packs",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "ring0_list_secrets",
       "toolset": "secrets",
       "privilege": "agent",
@@ -5803,6 +5843,25 @@
             "type": "integer",
             "description": "Optional GitHub org runner group ID."
           },
+          "runner_group_name": {
+            "type": "string",
+            "description": "Optional GitHub org runner group name for least-privilege org_runner_group onboarding."
+          },
+          "onboarding_scope": {
+            "type": "string",
+            "description": "Runner onboarding scope (repo or org_runner_group).",
+            "enum": [
+              "repo",
+              "org_runner_group"
+            ]
+          },
+          "allowed_github_actors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional allowlist of GitHub logins; when non-empty, both the triggering actor and PR author must match."
+          },
           "runner_version": {
             "type": "string",
             "description": "Optional GitHub Actions runner binary version."
@@ -5929,6 +5988,25 @@
           "runner_group_id": {
             "type": "integer",
             "description": "Updated runner group ID."
+          },
+          "runner_group_name": {
+            "type": "string",
+            "description": "Updated GitHub org runner group name."
+          },
+          "onboarding_scope": {
+            "type": "string",
+            "description": "Updated runner onboarding scope (repo or org_runner_group).",
+            "enum": [
+              "repo",
+              "org_runner_group"
+            ]
+          },
+          "allowed_github_actors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Updated allowlist of GitHub logins permitted to trigger and author workflow runs."
           },
           "runner_version": {
             "type": "string",
@@ -6407,6 +6485,25 @@
           "runner_group_id": {
             "type": "integer",
             "description": "Optional GitHub runner group ID."
+          },
+          "runner_group_name": {
+            "type": "string",
+            "description": "Optional GitHub org runner group name for least-privilege org_runner_group onboarding."
+          },
+          "onboarding_scope": {
+            "type": "string",
+            "description": "Runner onboarding scope (repo or org_runner_group).",
+            "enum": [
+              "repo",
+              "org_runner_group"
+            ]
+          },
+          "allowed_github_actors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Optional allowlist of GitHub logins permitted to trigger and author workflow runs."
           },
           "runner_version": {
             "type": "string",
