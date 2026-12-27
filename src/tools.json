@@ -2327,6 +2327,20 @@
           "reason": {
             "type": "string",
             "description": "Optional audit note explaining the decision."
+          },
+          "lease_duration": {
+            "type": "string",
+            "enum": [
+              "single",
+              "10m",
+              "1h",
+              "6h"
+            ],
+            "description": "Optional bounded temporary approval lease duration (default single)."
+          },
+          "passkey_assertion": {
+            "type": "object",
+            "description": "WebAuthn passkey step-up assertion payload required when the matched approval rule enforces require_passkey."
           }
         },
         "additionalProperties": false,
@@ -2334,6 +2348,84 @@
           "sandbox_id",
           "approval_id",
           "approved"
+        ]
+      }
+    },
+    {
+      "name": "ring0_list_approval_leases",
+      "toolset": "network",
+      "privilege": "agent",
+      "description": "List active and recent bounded temporary approval leases granted for a sandbox.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/sandboxes/{id}/approval-leases",
+        "pathParams": {
+          "id": "sandbox_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_revoke_approval_lease",
+      "toolset": "network",
+      "privilege": "operator",
+      "description": "Immediately revoke an active temporary approval lease on a sandbox so subsequent matching requests hold again.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/sandboxes/{id}/approval-leases/{lease_id}",
+        "pathParams": {
+          "id": "sandbox_id",
+          "lease_id": "lease_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Target sandbox ID."
+          },
+          "lease_id": {
+            "type": "string",
+            "description": "Target approval lease ID (als_*)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "sandbox_id",
+          "lease_id"
         ]
       }
     },
@@ -10349,6 +10441,68 @@
         "additionalProperties": false,
         "required": [
           "binding_id"
+        ]
+      }
+    },
+    {
+      "name": "ring0_list_passkeys",
+      "toolset": "account",
+      "privilege": "operator",
+      "description": "List WebAuthn FIDO2 passkeys registered for step-up approval verification.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/auth/passkeys",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ring0_delete_passkey",
+      "toolset": "account",
+      "privilege": "operator",
+      "description": "Delete a registered WebAuthn FIDO2 passkey by ID.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/auth/passkeys/{id}",
+        "pathParams": {
+          "id": "passkey_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "passkey_id": {
+            "type": "string",
+            "description": "Target registered passkey ID (pk_*)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "passkey_id"
         ]
       }
     }

@@ -1313,7 +1313,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 219 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 223 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -1334,7 +1334,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 219, `expected 219 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 223, `expected 223 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [
@@ -2957,7 +2957,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     }
   });
 
-  it("enforces explicit privilege classification parity across all 219 tools.json entries (deny-by-default)", () => {
+  it("enforces explicit privilege classification parity across all 223 tools.json entries (deny-by-default)", () => {
     // 1. Deny-by-default helper only permits explicit "agent" privilege
     assert.equal(isAgentToolPrivilege({ privilege: "agent" }), true);
     assert.equal(isAgentToolPrivilege({ privilege: "operator" }), false);
@@ -2977,7 +2977,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
         http: { method: string; path: string };
       }>;
     };
-    assert.equal(catalogRaw.tools.length, 219);
+    assert.equal(catalogRaw.tools.length, 223);
 
     const byName = new Map<string, (typeof catalogRaw.tools)[number]>();
     const derivedRestricted = new Set<string>();
@@ -3008,6 +3008,9 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     const requiredOperatorTools = [
       // Approvals and procedure governance
       "ring0_resolve_approval",
+      "ring0_revoke_approval_lease",
+      "ring0_list_passkeys",
+      "ring0_delete_passkey",
       "approve_procedure",
       "decide_procedure_approval",
       "update_procedure_policy",
@@ -3113,6 +3116,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_wake",
       "ring0_fork",
       "ring0_list_approvals",
+      "ring0_list_approval_leases",
       "ring0_list_api_keys",
       "ring0_api_key_self",
       "ring0_list_preview_ports",
