@@ -157,15 +157,16 @@ export const RESTRICTED_OPERATOR_TOOLS: ReadonlySet<string> = new Set(
  */
 export const RESTRICTED_DERIVED_VM_POLICY_ARGS: Readonly<Record<string, readonly string[]>> = {
   ring0_fork: ["network_policy"],
-  ring0_start_race: ["network_policy", "budgets"],
+  ring0_start_race: ["network_policy", "budgets", "max_llm_spend_usd"],
   ring0_rewind_sandbox: ["network_policy"],
   ring0_debug_fork_receipt: ["network_policy"],
   ring0_debug_gha_job: ["network_policy"],
 };
 
 /**
- * Snapshot-capable creation tools where combining `from_snapshot` with `network_policy`
- * under ambient CLI fallback credentials could boot a restricted snapshot with a relaxed policy.
+ * Snapshot-capable creation tools where combining `from_snapshot` with `network_policy`,
+ * `environment`, or `max_llm_spend_usd` under ambient CLI fallback credentials could boot a
+ * restricted snapshot with a relaxed egress policy or higher spend cap.
  */
 export const RESTRICTED_SNAPSHOT_POLICY_TOOLS: ReadonlySet<string> = new Set([
   "ring0_create_sandbox",
@@ -297,6 +298,11 @@ const SENSITIVE_OUTPUT_KEYS: ReadonlySet<string> = new Set([
   "private-key",
 ]);
 
+const SCHEMA_CONTAINER_KEYS: ReadonlySet<string> = new Set([
+  "input_schema",
+  "output_schema",
+]);
+
 const TOKEN_MINTING_TOOLS: ReadonlySet<string> = new Set([
   "ring0_create_api_key",
   "ring0_attenuate_api_key",
@@ -346,7 +352,12 @@ export function scrubMcpOutputValue(
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (scrubSensitiveKeys && SENSITIVE_OUTPUT_KEYS.has(k.trim().toLowerCase()) && v !== null && v !== undefined) {
+      const normalizedKey = k.trim().toLowerCase();
+      if (SCHEMA_CONTAINER_KEYS.has(normalizedKey)) {
+        // Preserve JSON Schema definitions (e.g. properties.password = { type: "string" }) while
+        // still scrubbing any accidental bearer token strings inside descriptions or examples.
+        out[k] = scrubMcpOutputValue(v, bearerToken, false);
+      } else if (scrubSensitiveKeys && SENSITIVE_OUTPUT_KEYS.has(normalizedKey) && typeof v === "string") {
         out[k] = "[redacted]";
       } else {
         out[k] = scrubMcpOutputValue(v, bearerToken, scrubSensitiveKeys);
@@ -1107,8 +1118,20 @@ export class Ring0McpServer {
     if (RESTRICTED_SNAPSHOT_POLICY_TOOLS.has(entry.name)) {
       const hasSnapshot =
         typeof args.from_snapshot === "string" && args.from_snapshot.trim().length > 0;
-      if (hasSnapshot && args.network_policy !== undefined && args.network_policy !== null) {
-        return "network_policy";
+      if (hasSnapshot) {
+        if (args.network_policy !== undefined && args.network_policy !== null) {
+          return "network_policy";
+        }
+        if (
+          typeof args.environment === "string"
+            ? args.environment.trim().length > 0
+            : args.environment !== undefined && args.environment !== null
+        ) {
+          return "environment";
+        }
+        if (args.max_llm_spend_usd !== undefined && args.max_llm_spend_usd !== null) {
+          return "max_llm_spend_usd";
+        }
       }
     }
     if (entry.name === "ring0_create_stack" && Array.isArray(args.services)) {
@@ -1116,8 +1139,20 @@ export class Ring0McpServer {
         if (isPlainObject(svc)) {
           const hasSnapshot =
             typeof svc.from_snapshot === "string" && svc.from_snapshot.trim().length > 0;
-          if (hasSnapshot && svc.network_policy !== undefined && svc.network_policy !== null) {
-            return "services[].network_policy";
+          if (hasSnapshot) {
+            if (svc.network_policy !== undefined && svc.network_policy !== null) {
+              return "services[].network_policy";
+            }
+            if (
+              typeof svc.environment === "string"
+                ? svc.environment.trim().length > 0
+                : svc.environment !== undefined && svc.environment !== null
+            ) {
+              return "services[].environment";
+            }
+            if (svc.max_llm_spend_usd !== undefined && svc.max_llm_spend_usd !== null) {
+              return "services[].max_llm_spend_usd";
+            }
           }
         }
       }

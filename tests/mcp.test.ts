@@ -4,9 +4,10 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import type { AddressInfo } from "node:net";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseCliArgs } from "../src/cli.js";
 import {
   CORE_TOOLSET_TOOLS,
   IMPLEMENTED_HTTP_SPEC_KEYS,
@@ -3420,6 +3421,36 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
           "ring0_create_eval",
           { name: "snap-eval", tasks: [], from_snapshot: "snap-1", network_policy: { outbound: "open" } },
         ],
+        [
+          19,
+          "ring0_start_race",
+          { sandbox_id: sbxId, count: 2, max_llm_spend_usd: 100 },
+        ],
+        [
+          21,
+          "ring0_create_sandbox",
+          { name: "snap-env-escape", from_snapshot: "snap-1", environment: "open-env" },
+        ],
+        [
+          22,
+          "ring0_get_or_create_named_sandbox",
+          { name: "snap-named-env-escape", from_snapshot: "snap-1", environment: "open-env" },
+        ],
+        [
+          23,
+          "ring0_create_sandbox",
+          { name: "snap-spend-escape", from_snapshot: "snap-1", max_llm_spend_usd: 50 },
+        ],
+        [
+          24,
+          "ring0_get_or_create_named_sandbox",
+          { name: "snap-named-spend-escape", from_snapshot: "snap-1", max_llm_spend_usd: 50 },
+        ],
+        [
+          25,
+          "ring0_create_eval",
+          { name: "snap-eval-spend", tasks: [], from_snapshot: "snap-1", max_llm_spend_usd: 50 },
+        ],
       ] as const) {
         const resp = await guarded.handleMessage({
           jsonrpc: "2.0",
@@ -3552,5 +3583,115 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       { path: "/sandboxes/sbx-1/snapshots", timeoutMs: 300_000 },
       { path: "/sandboxes/sbx-1/prompt", timeoutMs: 0 },
     ]);
+  });
+
+  it("preserves JSON Schema objects with sensitive property names during output scrubbing and get_procedure round-trip", async () => {
+    const procedurePayload = {
+      id: "proc-auth-1",
+      name: "rotate-db-user",
+      input_schema: {
+        type: "object",
+        properties: {
+          username: { type: "string" },
+          password: { type: "string", minLength: 16, description: "New database password" },
+          dsn: { type: "string", format: "uri" },
+          totp: { type: "string", pattern: "^[0-9]{6}$" },
+        },
+        required: ["username", "password"],
+      },
+      output_schema: {
+        type: "object",
+        properties: {
+          private_key: { type: "string" },
+          authorization: { type: "object", properties: { token_type: { type: "string" } } },
+        },
+      },
+      metadata: {
+        password: { type: "string", nested_secret_hint: `leaked ${VALID_KEY}` },
+        otp: "998877",
+      },
+    };
+
+    const scrubbed = scrubMcpOutputValue(procedurePayload, VALID_KEY, true) as Record<string, any>;
+    assert.deepEqual(scrubbed.input_schema, procedurePayload.input_schema);
+    assert.deepEqual(scrubbed.output_schema, procedurePayload.output_schema);
+    assert.deepEqual(scrubbed.metadata.password, {
+      type: "string",
+      nested_secret_hint: "leaked [redacted]",
+    });
+    assert.equal(scrubbed.metadata.otp, "[redacted]");
+
+    const fakeClient = {
+      apiKey: VALID_KEY,
+      timeoutMs: 60_000,
+      rawRequest: async () => procedurePayload,
+    } as any;
+    const srv = new Ring0McpServer({ client: fakeClient });
+    const resp = await srv.handleMessage({
+      jsonrpc: "2.0",
+      id: "proc-rt-1",
+      method: "tools/call",
+      params: { name: "get_procedure", arguments: { procedure_id: "proc-auth-1" } },
+    });
+    const res = resp?.result as { isError: boolean; content: Array<{ text: string }> };
+    assert.equal(res.isError, false);
+    const returned = JSON.parse(res.content[0].text) as Record<string, any>;
+    assert.deepEqual(returned.input_schema.properties.password, {
+      type: "string",
+      minLength: 16,
+      description: "New database password",
+    });
+  });
+
+  it("parseCliArgs accepts --flag value and --flag=value and fails closed on unknown, missing, or empty flags", () => {
+    const spaceForm = parseCliArgs([
+      "--sandbox",
+      "sbx-demo",
+      "--toolsets",
+      "core,files",
+      "--api-key",
+      "r0_key",
+      "--allow-admin-tools",
+    ]);
+    assert.equal(spaceForm.help, false);
+    assert.equal(spaceForm.options.sandbox, "sbx-demo");
+    assert.deepEqual(spaceForm.options.toolsets, ["core", "files"]);
+    assert.equal(spaceForm.options.apiKey, "r0_key");
+    assert.equal(spaceForm.options.allowAdminTools, true);
+
+    const eqForm = parseCliArgs([
+      "--sandbox=sbx-eq",
+      "--toolsets=core",
+      "--api-url=https://api.ring0.run",
+      "--edge-url=https://on.ring0.run",
+    ]);
+    assert.equal(eqForm.options.sandbox, "sbx-eq");
+    assert.deepEqual(eqForm.options.toolsets, ["core"]);
+    assert.equal(eqForm.options.apiUrl, "https://api.ring0.run");
+    assert.equal(eqForm.options.edgeUrl, "https://on.ring0.run");
+
+    const invalidCases: string[][] = [
+      ["--sandbox"],
+      ["--sandbox="],
+      ["--sandbox", ""],
+      ["--sandbox", "   "],
+      ["--sandbox", "--toolsets", "core"],
+      ["--toolsets"],
+      ["--toolsets="],
+      ["--toolsets", ""],
+      ["--toolsets", " , "],
+      ["--api-key="],
+      ["--unknown-flag"],
+      ["--sandbx=sbx-typo"],
+      ["stray-positional"],
+    ];
+    for (const argv of invalidCases) {
+      assert.throws(() => parseCliArgs(argv), `expected parseCliArgs(${JSON.stringify(argv)}) to throw`);
+    }
+
+    for (const badArgv of [["--sandbox="], ["--toolsets="], ["--unknown-flag"]]) {
+      const proc = spawnSync(process.execPath, [BIN_PATH, ...badArgv], { encoding: "utf8" });
+      assert.notEqual(proc.status, 0, `CLI should exit non-zero for ${JSON.stringify(badArgv)}`);
+    }
   });
 });
