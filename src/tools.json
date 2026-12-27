@@ -4491,7 +4491,18 @@
           },
           "value": {
             "type": "string",
-            "description": "Secret plaintext value (encrypted at rest; never exposed inside VMs)."
+            "description": "Secret plaintext or typed engine JSON config (encrypted at rest; never exposed inside VMs)."
+          },
+          "secret_kind": {
+            "type": "string",
+            "enum": [
+              "static",
+              "aws_sigv4",
+              "oauth2_refresh",
+              "oci_registry",
+              "mtls_client"
+            ],
+            "description": "Typed host-side credential engine kind (default: static)."
           },
           "description": {
             "type": "string",
@@ -4579,7 +4590,18 @@
           },
           "value": {
             "type": "string",
-            "description": "New secret value (optional if only updating allowed_domains or description)."
+            "description": "New secret value or typed engine JSON config (optional if only updating allowed_domains or description)."
+          },
+          "secret_kind": {
+            "type": "string",
+            "enum": [
+              "static",
+              "aws_sigv4",
+              "oauth2_refresh",
+              "oci_registry",
+              "mtls_client"
+            ],
+            "description": "Optional updated credential engine kind (requires supplying a matching value when changing kind)."
           },
           "description": {
             "type": "string",
