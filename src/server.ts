@@ -13,7 +13,7 @@ import * as ring0Sdk from "@ring0/sdk";
 
 export const SERVER_INFO = {
   name: "ring0-mcp-server",
-  version: "0.10.0", // x-release-please-version
+  version: "0.11.0", // x-release-please-version
 } as const;
 
 /**

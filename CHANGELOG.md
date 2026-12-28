@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.0 (2026-12-27)
+
+
+### Features
+
+* **approvals:** add WebAuthn passkey step-up and bounded temporary approval leases (#186) (addaa85)
+* **edge,egress,api,cli,web,sdk:** Wave 5.2 zero-CLI native SSH gateway and Wake-on-TCP VLAN service grants (#184) (e907bcc)
+* **egress,api,cli,sdks,web:** add Wave 5.1 host-side typed credential engines (SigV4, OAuth2, OCI, mTLS) (#182) (cbff99e)
+* **wave4:** zero-auth docs MCP, opt-in sleep_ttl_secs, API key rotation/disable/usage, RL cookbooks, and Product Radar history (#126) (4cb416b)
+* **wave5:** one-flag managed credential packs and GHA actor/org runner-group guardrails (#183) (4a46890)
+
 ## 0.10.0 (2026-12-25)
 
 
