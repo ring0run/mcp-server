@@ -143,13 +143,22 @@ const ENTRY_BY_NAME = new Map<string, CatalogToolEntry>(
 );
 
 /**
- * Operator-privilege tools disabled by default when the stdio MCP server falls back to
- * ambient CLI credentials (`~/.config/ring0/credentials.json`). Derived deny-by-default
- * from `tools.json`: any tool whose `privilege !== "agent"` is restricted.
+ * Operator-privilege tools disabled by default unless `--allow-admin-tools` /
+ * `RING0_MCP_ALLOW_ADMIN_TOOLS=true` / `allowAdminTools: true` is explicitly passed.
+ * Derived deny-by-default from `tools.json`: any tool whose `privilege !== "agent"` is restricted.
  */
 export const RESTRICTED_OPERATOR_TOOLS: ReadonlySet<string> = new Set(
   ALL_CATALOG_ENTRIES.filter((entry) => !isAgentToolPrivilege(entry)).map((entry) => entry.name),
 );
+
+/**
+ * Agent-privilege tools that can bypass idle hibernation or lifecycle caps (for example
+ * looping 24h keep-awake leases). Disabled under ambient CLI fallback credentials unless
+ * `allowAdminTools` is explicitly enabled, and excluded in single-sandbox pinned mode.
+ */
+export const RESTRICTED_AMBIENT_AGENT_TOOLS: ReadonlySet<string> = new Set([
+  "ring0_set_keep_awake",
+]);
 
 /**
  * Policy-override and limit-relaxation arguments on agent-privilege tools that derive a microVM
@@ -311,14 +320,15 @@ export const CORE_TOOLSET_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Tools that accept `sandbox_id` in pathParams but destroy the sandbox or create new fleet
- * sandboxes outside a single-sandbox pinned scope.
+ * Tools that accept `sandbox_id` in pathParams but destroy the sandbox, create new fleet
+ * sandboxes outside a single-sandbox pinned scope, or bypass idle hibernation / auto-destroy.
  */
 export const SINGLE_SANDBOX_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([
   "ring0_destroy_sandbox",
   "ring0_fork",
   "ring0_start_race",
   "ring0_recover_sandbox",
+  "ring0_set_keep_awake",
 ]);
 
 const SENSITIVE_OUTPUT_KEYS: ReadonlySet<string> = new Set([
@@ -963,6 +973,7 @@ export class Ring0McpServer {
   readonly usedFallbackCredentials: boolean;
   readonly allowAdminTools: boolean;
   private readonly _restrictOperatorTools: boolean;
+  private readonly _restrictAmbientAgentPolicies: boolean;
   private readonly _activeToolEntries: Map<string, CatalogToolEntry>;
   initialized: boolean;
 
@@ -1026,7 +1037,13 @@ export class Ring0McpServer {
         process.argv.slice(2).includes("--allow-admin-tools"));
     this.usedFallbackCredentials = usedFallbackCredentials;
     this.allowAdminTools = allowAdminTools;
-    this._restrictOperatorTools = usedFallbackCredentials && !allowAdminTools;
+    // Operator-privilege tools are opt-in across ALL credential sources (including RING0_API_KEY
+    // and --api-key) so a prompt-injected agent inheriting a broad key cannot approve its own
+    // holds or mutate alarms, secrets, or keys unless the operator passes --allow-admin-tools.
+    this._restrictOperatorTools = !allowAdminTools;
+    // Ambient CLI credentials additionally restrict derived-VM policy overrides, lifecycle cap
+    // relaxation, and keep-awake lease renewal on agent-privilege tools.
+    this._restrictAmbientAgentPolicies = usedFallbackCredentials && !allowAdminTools;
 
     const rawToolsets =
       options.toolsets ??
@@ -1058,13 +1075,16 @@ export class Ring0McpServer {
     const sandboxFiltered = this.pinnedSandbox
       ? toolsetEntries.filter((entry) => isSingleSandboxTool(entry))
       : toolsetEntries;
-    const entries = this._restrictOperatorTools
+    const operatorFiltered = this._restrictOperatorTools
       ? sandboxFiltered.filter((entry) => isAgentToolPrivilege(entry))
       : sandboxFiltered;
+    const entries = this._restrictAmbientAgentPolicies
+      ? operatorFiltered.filter((entry) => !RESTRICTED_AMBIENT_AGENT_TOOLS.has(entry.name))
+      : operatorFiltered;
 
     this._activeToolEntries = new Map(entries.map((entry) => [entry.name, entry]));
     this.activeTools = entries.map((entry) =>
-      toPublicToolDefinition(entry, this.pinnedSandbox, this._restrictOperatorTools),
+      toPublicToolDefinition(entry, this.pinnedSandbox, this._restrictAmbientAgentPolicies),
     );
     this.initialized = false;
   }
@@ -1159,6 +1179,12 @@ export class Ring0McpServer {
         }
         if (this._restrictOperatorTools && catalogEntry && !isAgentToolPrivilege(catalogEntry)) {
           result = this._restrictedOperatorToolError(catalogEntry.name);
+        } else if (
+          this._restrictAmbientAgentPolicies &&
+          catalogEntry &&
+          RESTRICTED_AMBIENT_AGENT_TOOLS.has(catalogEntry.name)
+        ) {
+          result = this._restrictedAmbientToolError(catalogEntry.name);
         } else if (typeof toolName !== "string" || !this._activeToolEntries.has(toolName)) {
           return {
             jsonrpc: "2.0",
@@ -1249,7 +1275,27 @@ export class Ring0McpServer {
             {
               error: "operator_tool_restricted",
               tool: name,
-              message: `Tool '${name}' is disabled when using ambient CLI credentials (~/.config/ring0/credentials.json). Pass a dedicated scoped RING0_API_KEY (or --api-key), or explicitly opt in with --allow-admin-tools (or RING0_MCP_ALLOW_ADMIN_TOOLS=1 / allowAdminTools: true).`,
+              message: `Tool '${name}' is an operator-privilege tool and is disabled by default (including with RING0_API_KEY, --api-key, or ambient CLI credentials). Explicitly opt in with --allow-admin-tools (or RING0_MCP_ALLOW_ADMIN_TOOLS=true / allowAdminTools: true).`,
+            },
+            null,
+            2,
+          ),
+        },
+      ],
+      isError: true,
+    };
+  }
+
+  private _restrictedAmbientToolError(name: string): McpCallToolResult {
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(
+            {
+              error: "operator_tool_restricted",
+              tool: name,
+              message: `Tool '${name}' is disabled when using ambient CLI credentials (~/.config/ring0/credentials.json) so agents cannot bypass idle hibernation or lifecycle limits. Pass a dedicated scoped RING0_API_KEY (or --api-key), or explicitly opt in with --allow-admin-tools (or RING0_MCP_ALLOW_ADMIN_TOOLS=true / allowAdminTools: true).`,
             },
             null,
             2,
@@ -1548,14 +1594,17 @@ export class Ring0McpServer {
       if (this._restrictOperatorTools && !isAgentToolPrivilege(entry)) {
         return this._restrictedOperatorToolError(entry.name);
       }
-      if (this._restrictOperatorTools) {
+      if (this._restrictAmbientAgentPolicies && RESTRICTED_AMBIENT_AGENT_TOOLS.has(entry.name)) {
+        return this._restrictedAmbientToolError(entry.name);
+      }
+      if (this._restrictAmbientAgentPolicies) {
         const restrictedArg = this._findRestrictedOperatorArg(entry, args);
         if (restrictedArg) {
           return this._restrictedOperatorArgError(entry.name, restrictedArg);
         }
       }
       validateArguments(entry, args);
-      if (this._restrictOperatorTools) {
+      if (this._restrictAmbientAgentPolicies) {
         const snapshotRestriction = await this._checkAmbientSnapshotSourceRestriction(entry, args);
         if (snapshotRestriction) {
           return snapshotRestriction;

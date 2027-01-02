@@ -12,6 +12,7 @@ import {
   CORE_TOOLSET_TOOLS,
   IMPLEMENTED_HTTP_SPEC_KEYS,
   PINNED_SANDBOX_RESTRICTED_ARGS,
+  RESTRICTED_AMBIENT_AGENT_TOOLS,
   RESTRICTED_DERIVED_VM_POLICY_ARGS,
   RESTRICTED_OPERATOR_TOOLS,
   Ring0McpServer,
@@ -1237,8 +1238,23 @@ function startMockApi(): Promise<MockApi> {
   });
 }
 
-function spawnMcpProcess(apiUrl: string, apiKey: string) {
-  const proc = spawn(process.execPath, [BIN_PATH, "--api-url", apiUrl, "--api-key", apiKey], {
+function spawnMcpProcess(
+  apiUrl: string,
+  apiKey: string,
+  options: { allowAdminTools?: boolean; env?: NodeJS.ProcessEnv; extraArgs?: string[] } = {},
+) {
+  const args = [BIN_PATH, "--api-url", apiUrl];
+  if (apiKey) {
+    args.push("--api-key", apiKey);
+  }
+  if (options.allowAdminTools ?? true) {
+    args.push("--allow-admin-tools");
+  }
+  if (options.extraArgs) {
+    args.push(...options.extraArgs);
+  }
+  const proc = spawn(process.execPath, args, {
+    env: options.env ?? process.env,
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -2709,18 +2725,21 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
         method: "tools/list",
         params: {},
       });
+      const expectedAmbientAgentNames = new Set(
+        Array.from(expectedAgentNames).filter((name) => !RESTRICTED_AMBIENT_AGENT_TOOLS.has(name)),
+      );
       const guardedTools = (guardedList?.result as { tools: Array<Record<string, unknown>> }).tools;
       const guardedToolNames = new Set(guardedTools.map((t) => String(t.name)));
       assert.equal(
         guardedToolNames.size,
-        expectedAgentNames.size,
-        `fallback server must list only the ${expectedAgentNames.size} agent tools, got ${guardedToolNames.size}`,
+        expectedAmbientAgentNames.size,
+        `fallback server must list only the ${expectedAmbientAgentNames.size} ambient-safe agent tools, got ${guardedToolNames.size}`,
       );
       for (const tool of guardedTools) {
         assert.equal(
-          expectedAgentNames.has(String(tool.name)),
+          expectedAmbientAgentNames.has(String(tool.name)),
           true,
-          `fallback server must only list agent-privilege tools, found ${String(tool.name)}`,
+          `fallback server must only list ambient-safe agent-privilege tools, found ${String(tool.name)}`,
         );
         assert.equal(
           "privilege" in tool,
@@ -2733,6 +2752,13 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
           guardedToolNames.has(restricted),
           false,
           `fallback server must hide operator tool ${restricted} from tools/list`,
+        );
+      }
+      for (const ambientRestricted of RESTRICTED_AMBIENT_AGENT_TOOLS) {
+        assert.equal(
+          guardedToolNames.has(ambientRestricted),
+          false,
+          `fallback server must hide ambient-restricted tool ${ambientRestricted} from tools/list`,
         );
       }
 
@@ -3284,7 +3310,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.ok(pinNames.has("ring0_create_preview_token"));
     assert.ok(pinNames.has("ring0_rewind_sandbox"));
     assert.ok(pinNames.has("ring0_get_keep_awake"));
-    assert.ok(pinNames.has("ring0_set_keep_awake"));
+    assert.ok(!pinNames.has("ring0_set_keep_awake"));
     assert.ok(pinNames.has("ring0_release_keep_awake"));
     assert.ok(pinNames.has("ring0_get_sandbox_timeline"));
     assert.ok(pinNames.has("ring0_wait_run"));
@@ -3310,8 +3336,8 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.ok(!pinNames.has("ring0_docs_ask"));
     const execDef = pinList.result.tools.find((t) => t.name === "ring0_exec");
     assert.ok(!execDef?.inputSchema.required?.includes("sandbox_id"));
-    const keepAwakeDef = pinList.result.tools.find((t) => t.name === "ring0_set_keep_awake");
-    assert.ok(!keepAwakeDef?.inputSchema.required?.includes("sandbox_id"));
+    const getKeepAwakeDef = pinList.result.tools.find((t) => t.name === "ring0_get_keep_awake");
+    assert.ok(!getKeepAwakeDef?.inputSchema.required?.includes("sandbox_id"));
     const timelineDef = pinList.result.tools.find((t) => t.name === "ring0_get_sandbox_timeline");
     assert.ok(!timelineDef?.inputSchema.required?.includes("sandbox_id"));
 
@@ -4021,6 +4047,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     const patchCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
     const hibernateCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
     const stopCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
+    const keepAwakeCalls: Array<{ id: string; body: Record<string, unknown> }> = [];
     const sandboxesById = new Map<string, Record<string, unknown>>([
       ["sbx-persist", { id: "sbx-persist", name: "persist", state: "running", ephemeral: false }],
       ["sbx-ephem", { id: "sbx-ephem", name: "ephem", state: "running", ephemeral: true }],
@@ -4070,6 +4097,11 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
             send(200, { sandbox: { ...sbx, state: "stopped" }, snapshot_id: "", destroyed: Boolean(sbx.ephemeral) });
             return;
           }
+          if (method === "POST" && rest === "keep-awake") {
+            keepAwakeCalls.push({ id, body });
+            send(200, { sandbox_id: id, active: true, remaining_secs: body.duration_secs ?? 3600 });
+            return;
+          }
         }
         send(404, { error: "not_found", message: `unhandled ${method} ${pathname}` });
       });
@@ -4092,12 +4124,34 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
 
       // 1. Ambient CLI credentials reject cost-cap & lifecycle limit arguments on ring0_update_sandbox
+      //    and block ring0_set_keep_awake so agents cannot loop 24h leases to bypass idle hibernation.
       const ambient = new Ring0McpServer({});
       const ambientUpdateDef = ambient.activeTools.find((t) => t.name === "ring0_update_sandbox");
       assert.ok(ambientUpdateDef);
       for (const arg of ["max_compute_cost_usd", "compute_cost_action", "hard_ttl_secs", "idle_hibernate_secs"]) {
         assert.equal(arg in ambientUpdateDef.inputSchema.properties, false, `ambient schema must omit ${arg}`);
       }
+      assert.equal(
+        ambient.activeTools.some((t) => t.name === "ring0_set_keep_awake"),
+        false,
+        "ambient mode must omit ring0_set_keep_awake from tools/list",
+      );
+      const ambientKeepAwakeBlocked = await ambient.handleMessage({
+        jsonrpc: "2.0",
+        id: 501,
+        method: "tools/call",
+        params: {
+          name: "ring0_set_keep_awake",
+          arguments: { sandbox_id: "sbx-persist", duration_secs: 86400 },
+        },
+      });
+      const ambientKeepAwakeRes = ambientKeepAwakeBlocked?.result as {
+        isError: boolean;
+        content: Array<{ text: string }>;
+      };
+      assert.equal(ambientKeepAwakeRes.isError, true);
+      assert.equal(JSON.parse(ambientKeepAwakeRes.content[0].text).error, "operator_tool_restricted");
+      assert.equal(keepAwakeCalls.length, 0, "blocked ambient keep-awake must never call POST /keep-awake");
 
       for (const [reqId, badArgs, expectedArg] of [
         [1, { sandbox_id: "sbx-persist", max_compute_cost_usd: null }, "max_compute_cost_usd"],
@@ -4150,12 +4204,35 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       assert.equal((setCapResp?.result as { isError: boolean }).isError, false);
       assert.equal(patchCalls.at(-1)?.body.max_compute_cost_usd, 12.5);
 
-      // 2. Pinned sandbox mode (even with explicit API key) blocks cost caps, TTL/sleep limits, and ttl_action='destroy'
+      const explicitKeepAwake = await explicitServer.handleMessage({
+        jsonrpc: "2.0",
+        id: 801,
+        method: "tools/call",
+        params: { name: "ring0_set_keep_awake", arguments: { sandbox_id: "sbx-persist", duration_secs: 3600 } },
+      });
+      assert.equal((explicitKeepAwake?.result as { isError: boolean }).isError, false);
+      assert.equal(keepAwakeCalls.length, 1);
+
+      // 2. Pinned sandbox mode (even with explicit API key) blocks cost caps, TTL/sleep limits,
+      //    ttl_action='destroy', and ring0_set_keep_awake
       const pinnedPersist = new Ring0McpServer({
         apiUrl: limitBaseUrl,
         apiKey: VALID_KEY,
         sandbox: "sbx-persist",
       });
+      assert.equal(
+        pinnedPersist.activeTools.some((t) => t.name === "ring0_set_keep_awake"),
+        false,
+        "pinned sandbox mode must omit ring0_set_keep_awake from tools/list",
+      );
+      const pinnedKeepAwakeBlocked = await pinnedPersist.handleMessage({
+        jsonrpc: "2.0",
+        id: 802,
+        method: "tools/call",
+        params: { name: "ring0_set_keep_awake", arguments: { duration_secs: 86400 } },
+      });
+      assert.equal(pinnedKeepAwakeBlocked?.error?.code, -32602);
+      assert.equal(keepAwakeCalls.length, 1, "blocked pinned keep-awake must never call POST /keep-awake");
       const pinnedUpdateDef = pinnedPersist.activeTools.find((t) => t.name === "ring0_update_sandbox");
       assert.ok(pinnedUpdateDef);
       for (const arg of PINNED_SANDBOX_RESTRICTED_ARGS.ring0_update_sandbox) {
@@ -4577,7 +4654,11 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       },
     } as any;
 
-    const srv = new Ring0McpServer({ client: fakeClient, toolsets: ["automation"] });
+    const srv = new Ring0McpServer({
+      client: fakeClient,
+      toolsets: ["automation"],
+      allowAdminTools: true,
+    });
     const callTool = async (name: string, args: Record<string, unknown>) => {
       const resp = await srv.handleMessage({
         jsonrpc: "2.0",
@@ -4635,5 +4716,146 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.deepEqual(calls[4].body, { duration_secs: 86400 });
     assert.deepEqual(calls[6].query, { limit: 25 });
     assert.equal(calls[7].responseType, "empty");
+  });
+
+  it("blocks operator tools by default for env-sourced RING0_API_KEY and --api-key unless --allow-admin-tools is explicitly enabled", async () => {
+    const savedApiKey = process.env.RING0_API_KEY;
+    const savedApiUrl = process.env.RING0_API_URL;
+    const savedAllowAdmin = process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+
+    try {
+      process.env.RING0_API_KEY = VALID_KEY;
+      process.env.RING0_API_URL = mock.baseUrl;
+      delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+
+      // 1. Env-sourced RING0_API_KEY without opt-in hides and blocks operator tools
+      //    (including ring0_resolve_approval, decide_procedure_approval, and create_alarm).
+      const envGuarded = new Ring0McpServer({});
+      assert.equal(envGuarded.usedFallbackCredentials, false);
+      assert.equal(envGuarded.allowAdminTools, false);
+
+      const envList = (await envGuarded.handleMessage({
+        jsonrpc: "2.0",
+        id: "env-list",
+        method: "tools/list",
+        params: {},
+      })) as { result: { tools: Array<{ name: string }> } };
+      const envNames = new Set(envList.result.tools.map((t) => t.name));
+      assert.equal(envNames.has("ring0_resolve_approval"), false);
+      assert.equal(envNames.has("decide_procedure_approval"), false);
+      assert.equal(envNames.has("create_alarm"), false);
+      assert.equal(envNames.has("ring0_create_api_key"), false);
+      // Agent-privilege tools remain available (including list_alarms / ring0_exec / ring0_set_keep_awake).
+      assert.equal(envNames.has("ring0_exec"), true);
+      assert.equal(envNames.has("list_alarms"), true);
+      assert.equal(envNames.has("ring0_set_keep_awake"), true);
+
+      for (const [reqId, toolName, toolArgs] of [
+        [
+          "env-blk-1",
+          "ring0_resolve_approval",
+          { sandbox_id: "sbx-1", approval_id: "appr-1", approved: true },
+        ],
+        [
+          "env-blk-2",
+          "decide_procedure_approval",
+          { procedure_id: "proc_mcp001", invocation_id: "pinv_mcp001", decision: "approve" },
+        ],
+        [
+          "env-blk-3",
+          "create_alarm",
+          {
+            name: "Unauthorized alarm",
+            target: { type: "org" },
+            condition: { type: "egress_inactivity", window_secs: 3600 },
+          },
+        ],
+      ] as const) {
+        const resp = await envGuarded.handleMessage({
+          jsonrpc: "2.0",
+          id: reqId,
+          method: "tools/call",
+          params: { name: toolName, arguments: toolArgs },
+        });
+        const res = resp?.result as { isError: boolean; content: Array<{ text: string }> };
+        assert.equal(res.isError, true, `${toolName} must be blocked on env-sourced RING0_API_KEY`);
+        const body = JSON.parse(res.content[0].text) as { error: string; message: string };
+        assert.equal(body.error, "operator_tool_restricted");
+        assert.match(body.message, /--allow-admin-tools/);
+      }
+
+      // 2. Explicit --api-key (via options.apiKey) also blocks operator tools by default.
+      const flagGuarded = new Ring0McpServer({ apiUrl: mock.baseUrl, apiKey: VALID_KEY });
+      assert.equal(flagGuarded.allowAdminTools, false);
+      assert.equal(
+        flagGuarded.activeTools.some((t) => t.name === "create_alarm"),
+        false,
+      );
+      const flagBlocked = await flagGuarded.handleMessage({
+        jsonrpc: "2.0",
+        id: "flag-blk",
+        method: "tools/call",
+        params: {
+          name: "decide_procedure_approval",
+          arguments: { procedure_id: "proc_mcp001", invocation_id: "pinv_mcp001", decision: "approve" },
+        },
+      });
+      const flagRes = flagBlocked?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(flagRes.isError, true);
+      assert.equal(JSON.parse(flagRes.content[0].text).error, "operator_tool_restricted");
+
+      // 3. Stdio CLI process with RING0_API_KEY env var omits operator tools by default,
+      //    and restores them when --allow-admin-tools or RING0_MCP_ALLOW_ADMIN_TOOLS=true is set.
+      const cleanEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        RING0_API_URL: mock.baseUrl,
+        RING0_API_KEY: VALID_KEY,
+      };
+      delete cleanEnv.RING0_MCP_ALLOW_ADMIN_TOOLS;
+      const defaultProc = spawnMcpProcess(mock.baseUrl, "", {
+        allowAdminTools: false,
+        env: cleanEnv,
+      });
+      try {
+        const listDefault = await defaultProc.sendRequest(1, "tools/list", {});
+        const defaultNames = new Set(
+          (listDefault.result.tools as Array<{ name: string }>).map((t) => t.name),
+        );
+        assert.equal(defaultNames.has("decide_procedure_approval"), false);
+        assert.equal(defaultNames.has("create_alarm"), false);
+        assert.equal(defaultNames.has("ring0_resolve_approval"), false);
+      } finally {
+        await defaultProc.close();
+      }
+
+      const optInProc = spawnMcpProcess(mock.baseUrl, "", {
+        allowAdminTools: true,
+        env: cleanEnv,
+      });
+      try {
+        const listOptIn = await optInProc.sendRequest(1, "tools/list", {});
+        const optInNames = new Set(
+          (listOptIn.result.tools as Array<{ name: string }>).map((t) => t.name),
+        );
+        assert.equal(optInNames.has("decide_procedure_approval"), true);
+        assert.equal(optInNames.has("create_alarm"), true);
+        assert.equal(optInNames.has("ring0_resolve_approval"), true);
+      } finally {
+        await optInProc.close();
+      }
+
+      process.env.RING0_MCP_ALLOW_ADMIN_TOOLS = "true";
+      const envOptIn = new Ring0McpServer({});
+      assert.equal(envOptIn.allowAdminTools, true);
+      assert.equal(envOptIn.activeTools.some((t) => t.name === "create_alarm"), true);
+      assert.equal(envOptIn.activeTools.some((t) => t.name === "decide_procedure_approval"), true);
+    } finally {
+      if (savedApiKey === undefined) delete process.env.RING0_API_KEY;
+      else process.env.RING0_API_KEY = savedApiKey;
+      if (savedApiUrl === undefined) delete process.env.RING0_API_URL;
+      else process.env.RING0_API_URL = savedApiUrl;
+      if (savedAllowAdmin === undefined) delete process.env.RING0_MCP_ALLOW_ADMIN_TOOLS;
+      else process.env.RING0_MCP_ALLOW_ADMIN_TOOLS = savedAllowAdmin;
+    }
   });
 });

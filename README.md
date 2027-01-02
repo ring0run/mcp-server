@@ -46,6 +46,17 @@ RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --toolsets sandboxes,files
 RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --sandbox sbx-demo
 ```
 
+### Operator Tools Opt-In (`--allow-admin-tools`)
+
+By default, local stdio sessions only expose agent-privilege tools (even when credentials are provided via `RING0_API_KEY` or `--api-key`). Operator-privilege tools (such as resolving Safe YOLO approval holds, approving procedure revisions, managing observability alarms, mutating network policies, or creating/rotating API keys and secrets) are hidden and blocked by default so an agent inheriting a broad key cannot escalate privileges.
+
+When an operator intentionally needs administrative tools in a local MCP session, opt in explicitly with `--allow-admin-tools` or `RING0_MCP_ALLOW_ADMIN_TOOLS=true`:
+
+```bash
+RING0_API_KEY=ring0_live_... npx -y @ring0/mcp-server --allow-admin-tools
+RING0_API_KEY=ring0_live_... RING0_MCP_ALLOW_ADMIN_TOOLS=true npx -y @ring0/mcp-server
+```
+
 ## Full API Parity (231 Tools Across 19 Toolsets)
 
 Both the hosted Streamable HTTP server (`https://api.ring0.run/mcp`) and local `@ring0/mcp-server` share the exact same canonical 231-tool catalog:
