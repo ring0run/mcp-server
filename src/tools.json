@@ -158,7 +158,7 @@
           },
           "network_policy": {
             "type": "object",
-            "description": "Host-enforced Safe YOLO egress/ingress policy (outbound, allow_domains, ordered l7_rules, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals with optional inject_in_json_body, upstream_proxy, and git_rules, postgres_rules, ssh_rules, redis_rules, mysql_rules, mongo_rules, kafka_rules)."
+            "description": "Host-enforced Safe YOLO egress/ingress policy (outbound, allow_domains, observe_l7_domains, ordered l7_rules, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals with optional inject_in_json_body, upstream_proxy, and git_rules, postgres_rules, ssh_rules, redis_rules, mysql_rules, mongo_rules, kafka_rules)."
           },
           "max_llm_spend_usd": {
             "type": "number",
@@ -2039,7 +2039,7 @@
           },
           "policy": {
             "type": "object",
-            "description": "Full NetworkPolicy object (outbound, inbound, allow_domains, learn_window_secs, ordered l7_rules, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals with optional inject_in_json_body, upstream_proxy, git_rules, postgres_rules, pinned host-key ssh_rules, redis_rules, mysql_rules, mongo_rules, and kafka_rules)."
+            "description": "Full NetworkPolicy object (outbound, inbound, allow_domains, observe_l7_domains, learn_window_secs, ordered l7_rules, HTTP/1.1, HTTP/2 & gRPC credentials/budgets/approvals with optional inject_in_json_body, upstream_proxy, git_rules, postgres_rules, pinned host-key ssh_rules, redis_rules, mysql_rules, mongo_rules, and kafka_rules)."
           }
         },
         "additionalProperties": false,
@@ -4948,7 +4948,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Subscribed event types (ready, hibernated, woken, forked, resized, stopped, destroyed, approval_required, doom_loop_triggered, idle_warning, ttl_expiring)."
+            "description": "Subscribed event types (ready, hibernated, woken, forked, resized, stopped, destroyed, approval_required, doom_loop_triggered, run.completed, run.failed, idle_warning, ttl_expiring, alarm.firing, alarm.resolved)."
           },
           "enabled": {
             "type": "boolean",
@@ -10503,6 +10503,418 @@
         "additionalProperties": false,
         "required": [
           "passkey_id"
+        ]
+      }
+    },
+    {
+      "name": "list_alarms",
+      "toolset": "automation",
+      "privilege": "agent",
+      "description": "List observability alarms in the active organization with aggregate status, per-sandbox instance states, last matching egress activity, and L7 visibility warnings.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/alarms",
+        "pathParams": {},
+        "queryParams": {
+          "sandbox_id": "sandbox_id",
+          "status": "status"
+        },
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "sandbox_id": {
+            "type": "string",
+            "description": "Optional sandbox ID filter to show alarms matching that sandbox."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "firing",
+              "pending_grace",
+              "paused",
+              "muted",
+              "disabled"
+            ],
+            "description": "Optional aggregate alarm status filter."
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "create_alarm",
+      "toolset": "automation",
+      "privilege": "operator",
+      "description": "Create an observability alarm monitoring sandbox outbound egress inactivity or error-rate spikes, with email, webhook, and Slack notifications.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/alarms",
+        "pathParams": {},
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Human-readable alarm name."
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional description or runbook notes."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the alarm is enabled immediately (default: true)."
+          },
+          "target": {
+            "type": "object",
+            "description": "Target selector: {type: 'sandbox', sandbox_id}, {type: 'labels', match_labels}, or {type: 'org', exclude_ephemeral?}."
+          },
+          "condition": {
+            "type": "object",
+            "description": "Condition object: {type: 'egress_inactivity', window_secs?, domains?, path_prefix?, require_success?} or {type: 'egress_error_spike', window_secs?, min_requests?, error_rate_pct?, domains?, path_prefix?}."
+          },
+          "when_not_running": {
+            "type": "string",
+            "enum": [
+              "pause",
+              "fire_on_unexpected_stop",
+              "fire"
+            ],
+            "description": "Behavior when a targeted sandbox is not running."
+          },
+          "not_running_grace_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Grace window in seconds before firing when a sandbox stops running."
+          },
+          "startup_grace_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Grace window in seconds after alarm creation or sandbox start before evaluating inactivity."
+          },
+          "repeat_interval_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Optional repeat notification interval in seconds while firing (0 notifies once until resolved)."
+          },
+          "notify_on_resolve": {
+            "type": "boolean",
+            "description": "Send a resolution notification when a firing alarm recovers."
+          },
+          "channels": {
+            "type": "object",
+            "description": "Notification channels: {email?: {enabled?, recipient_mode?, member_user_ids?}, notify_webhooks?, notify_slack?}."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "target",
+          "condition"
+        ]
+      }
+    },
+    {
+      "name": "get_alarm",
+      "toolset": "automation",
+      "privilege": "agent",
+      "description": "Inspect a single observability alarm by ID, including configuration, per-sandbox instance states, and any L7 visibility warnings.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/alarms/{id}",
+        "pathParams": {
+          "id": "alarm_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "alarm_id": {
+            "type": "string",
+            "description": "Target alarm ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "alarm_id"
+        ]
+      }
+    },
+    {
+      "name": "update_alarm",
+      "toolset": "automation",
+      "privilege": "operator",
+      "description": "Update an existing observability alarm's name, description, enabled state, target, condition, stopped-sandbox policy, timing, or notification channels.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "PATCH",
+        "path": "/alarms/{id}",
+        "pathParams": {
+          "id": "alarm_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "alarm_id": {
+            "type": "string",
+            "description": "Target alarm ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Updated alarm name."
+          },
+          "description": {
+            "type": "string",
+            "description": "Updated description or runbook notes."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Enable or disable the alarm."
+          },
+          "target": {
+            "type": "object",
+            "description": "Updated target selector."
+          },
+          "condition": {
+            "type": "object",
+            "description": "Updated alarm condition."
+          },
+          "when_not_running": {
+            "type": "string",
+            "enum": [
+              "pause",
+              "fire_on_unexpected_stop",
+              "fire"
+            ],
+            "description": "Updated behavior when a targeted sandbox is not running."
+          },
+          "not_running_grace_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Updated grace window in seconds before firing when not running."
+          },
+          "startup_grace_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Updated startup grace window in seconds."
+          },
+          "repeat_interval_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Updated repeat notification interval in seconds (0 notifies once until resolved)."
+          },
+          "notify_on_resolve": {
+            "type": "boolean",
+            "description": "Updated resolve notification toggle."
+          },
+          "channels": {
+            "type": "object",
+            "description": "Updated notification channels."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "alarm_id"
+        ]
+      }
+    },
+    {
+      "name": "delete_alarm",
+      "toolset": "automation",
+      "privilege": "operator",
+      "description": "Permanently delete an observability alarm and its evaluation state.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "DELETE",
+        "path": "/alarms/{id}",
+        "pathParams": {
+          "id": "alarm_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "empty"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "alarm_id": {
+            "type": "string",
+            "description": "Target alarm ID to delete."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "alarm_id"
+        ]
+      }
+    },
+    {
+      "name": "mute_alarm",
+      "toolset": "automation",
+      "privilege": "operator",
+      "description": "Mute notifications for an observability alarm for duration_secs seconds, or pass duration_secs=0 to unmute immediately.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "POST",
+        "path": "/alarms/{id}/mute",
+        "pathParams": {
+          "id": "alarm_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "alarm_id": {
+            "type": "string",
+            "description": "Target alarm ID."
+          },
+          "duration_secs": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Mute duration in seconds (pass 0 to unmute immediately)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "alarm_id",
+          "duration_secs"
+        ]
+      }
+    },
+    {
+      "name": "test_alarm",
+      "toolset": "automation",
+      "privilege": "operator",
+      "description": "Send a synthetic test notification across all enabled notification channels (email, webhooks, Slack) for an observability alarm.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "http": {
+        "method": "POST",
+        "path": "/alarms/{id}/test",
+        "pathParams": {
+          "id": "alarm_id"
+        },
+        "queryParams": {},
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "alarm_id": {
+            "type": "string",
+            "description": "Target alarm ID."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "alarm_id"
+        ]
+      }
+    },
+    {
+      "name": "list_alarm_events",
+      "toolset": "automation",
+      "privilege": "agent",
+      "description": "List recent firing, resolution, mute, test, and target lifecycle events for an observability alarm.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "http": {
+        "method": "GET",
+        "path": "/alarms/{id}/events",
+        "pathParams": {
+          "id": "alarm_id"
+        },
+        "queryParams": {
+          "limit": "limit"
+        },
+        "headerParams": {},
+        "bodyFields": {},
+        "responseMode": "json"
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "alarm_id": {
+            "type": "string",
+            "description": "Target alarm ID."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "description": "Maximum number of alarm events to return (default 50)."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "alarm_id"
         ]
       }
     }

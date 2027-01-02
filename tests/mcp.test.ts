@@ -1316,7 +1316,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     await new Promise<void>((resolve) => mock.server.close(() => resolve()));
   });
 
-  it("completes MCP handshake, lists all 223 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
+  it("completes MCP handshake, lists all 231 parity tools (preserving all 17 legacy names), stays synced with contracts/mcp/tools.json, and executes flows", async () => {
     const initResp = await mcp.sendRequest(1, "initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
@@ -1337,7 +1337,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       annotations?: Record<string, boolean>;
       inputSchema: { properties: Record<string, unknown> };
     }>;
-    assert.equal(listedTools.length, 223, `expected 223 canonical MCP tools, got ${listedTools.length}`);
+    assert.equal(listedTools.length, 231, `expected 231 canonical MCP tools, got ${listedTools.length}`);
     const toolNames = new Set(listedTools.map((t) => t.name));
     assert.equal(toolNames.size, listedTools.length, "tool names must be unique");
     for (const legacy of [
@@ -1394,6 +1394,12 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_set_otel_config",
       "ring0_delete_otel_config",
       "ring0_test_otel_config",
+      // Observability alarms mutations
+      "create_alarm",
+      "update_alarm",
+      "delete_alarm",
+      "mute_alarm",
+      "test_alarm",
       "ring0_list_templates",
       "ring0_create_template",
       "ring0_get_template",
@@ -1417,6 +1423,12 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_set_otel_config",
       "ring0_delete_otel_config",
       "ring0_test_otel_config",
+      // Observability alarms mutations
+      "create_alarm",
+      "update_alarm",
+      "delete_alarm",
+      "mute_alarm",
+      "test_alarm",
       "list_procedures",
       "create_procedure",
       "get_procedure",
@@ -2960,7 +2972,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     }
   });
 
-  it("enforces explicit privilege classification parity across all 223 tools.json entries (deny-by-default)", () => {
+  it("enforces explicit privilege classification parity across all 231 tools.json entries (deny-by-default)", () => {
     // 1. Deny-by-default helper only permits explicit "agent" privilege
     assert.equal(isAgentToolPrivilege({ privilege: "agent" }), true);
     assert.equal(isAgentToolPrivilege({ privilege: "operator" }), false);
@@ -2980,7 +2992,7 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
         http: { method: string; path: string };
       }>;
     };
-    assert.equal(catalogRaw.tools.length, 223);
+    assert.equal(catalogRaw.tools.length, 231);
 
     const byName = new Map<string, (typeof catalogRaw.tools)[number]>();
     const derivedRestricted = new Set<string>();
@@ -3083,6 +3095,12 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_set_otel_config",
       "ring0_delete_otel_config",
       "ring0_test_otel_config",
+      // Observability alarms mutations
+      "create_alarm",
+      "update_alarm",
+      "delete_alarm",
+      "mute_alarm",
+      "test_alarm",
       "ring0_create_gha_integration",
       "ring0_update_gha_integration",
       "ring0_delete_gha_integration",
@@ -3144,6 +3162,9 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
       "ring0_sandbox_right_sizing",
       "ring0_debug_gha_job",
       "ring0_gha_job_right_sizing",
+      "list_alarms",
+      "get_alarm",
+      "list_alarm_events",
     ]) {
       const entry = byName.get(name);
       assert.ok(entry, `expected agent tool '${name}' to exist in tools.json`);
@@ -4470,5 +4491,149 @@ describe("@ring0/mcp-server stdio JSON-RPC 2.0", () => {
     assert.equal(errPayload.text, "partial\n");
     assert.equal(errPayload.exit_code, -1);
     assert.equal(errPayload.error, "stream error: upstream unavailable");
+  });
+
+  it("executes all 8 observability alarm MCP tools with exact HTTP methods, paths, queries, and bodies", async () => {
+    const calls: Array<{ method: string; path: string; query?: Record<string, unknown>; body?: unknown; responseType?: string }> = [];
+    const sampleAlarm = {
+      id: "alm_01",
+      org_id: "org_01",
+      name: "Agent heartbeat",
+      description: "Alerts when egress stops",
+      enabled: true,
+      status: "ok",
+      is_muted: false,
+      target: { type: "sandbox", sandbox_id: "sbx_01" },
+      condition: {
+        type: "egress_inactivity",
+        window_secs: 86400,
+        domains: ["api.anthropic.com"],
+        path_prefix: "/v1/messages",
+        require_success: true,
+      },
+      when_not_running: "fire_on_unexpected_stop",
+      not_running_grace_secs: 300,
+      startup_grace_secs: 600,
+      repeat_interval_secs: 0,
+      notify_on_resolve: true,
+      channels: {
+        email: { enabled: true, recipient_mode: "org_owners" },
+        notify_webhooks: true,
+        notify_slack: false,
+      },
+      matched_sandboxes: 1,
+      firing_sandboxes: 0,
+      instances: [],
+      warnings: [],
+      created_at_unix: 1700000000,
+      updated_at_unix: 1700000000,
+      enabled_at_unix: 1700000000,
+    };
+
+    const fakeClient = {
+      apiUrl: "https://api.ring0.test",
+      apiKey: VALID_KEY,
+      timeoutMs: 60_000,
+      rawRequest: async (method: string, reqPath: string, opts?: { query?: Record<string, unknown>; body?: unknown; responseType?: string }) => {
+        calls.push({ method, path: reqPath, query: opts?.query, body: opts?.body, responseType: opts?.responseType });
+        if (method === "GET" && reqPath === "/alarms") {
+          return { alarms: [sampleAlarm] };
+        }
+        if (method === "POST" && reqPath === "/alarms") {
+          return { alarm: sampleAlarm, warnings: [] };
+        }
+        if (method === "GET" && reqPath === "/alarms/alm_01") {
+          return { alarm: sampleAlarm };
+        }
+        if (method === "PATCH" && reqPath === "/alarms/alm_01") {
+          return { alarm: { ...sampleAlarm, enabled: false, status: "disabled" }, warnings: [] };
+        }
+        if (method === "POST" && reqPath === "/alarms/alm_01/mute") {
+          return { alarm: { ...sampleAlarm, is_muted: true, status: "muted", muted_until_unix: 1700086400 } };
+        }
+        if (method === "POST" && reqPath === "/alarms/alm_01/test") {
+          return { results: [{ channel: "email", status: "sent", recipients: 2 }] };
+        }
+        if (method === "GET" && reqPath === "/alarms/alm_01/events") {
+          return {
+            events: [
+              {
+                id: "almev_01",
+                alarm_id: "alm_01",
+                sandbox_id: "sbx_01",
+                event_type: "test",
+                reason: "manual_test",
+                summary: "Synthetic test notification sent",
+                channels_notified: ["email"],
+                created_at_unix: 1700000100,
+              },
+            ],
+          };
+        }
+        if (method === "DELETE" && reqPath === "/alarms/alm_01") {
+          return undefined;
+        }
+        throw new Error(`Unexpected call ${method} ${reqPath}`);
+      },
+    } as any;
+
+    const srv = new Ring0McpServer({ client: fakeClient, toolsets: ["automation"] });
+    const callTool = async (name: string, args: Record<string, unknown>) => {
+      const resp = await srv.handleMessage({
+        jsonrpc: "2.0",
+        id: name,
+        method: "tools/call",
+        params: { name, arguments: args },
+      });
+      const res = resp?.result as { isError: boolean; content: Array<{ text: string }> };
+      assert.equal(res.isError, false, `${name} failed: ${res.content[0]?.text}`);
+      return JSON.parse(res.content[0].text) as Record<string, unknown>;
+    };
+
+    const listed = await callTool("list_alarms", { sandbox_id: "sbx_01", status: "ok" });
+    assert.equal((listed.alarms as unknown[]).length, 1);
+
+    const created = await callTool("create_alarm", {
+      name: "Agent heartbeat",
+      target: { type: "sandbox", sandbox_id: "sbx_01" },
+      condition: { type: "egress_inactivity", window_secs: 86400, domains: ["api.anthropic.com"] },
+    });
+    assert.equal((created.alarm as Record<string, unknown>).id, "alm_01");
+
+    const fetched = await callTool("get_alarm", { alarm_id: "alm_01" });
+    assert.equal((fetched.alarm as Record<string, unknown>).name, "Agent heartbeat");
+
+    const updated = await callTool("update_alarm", { alarm_id: "alm_01", enabled: false });
+    assert.equal((updated.alarm as Record<string, unknown>).enabled, false);
+
+    const muted = await callTool("mute_alarm", { alarm_id: "alm_01", duration_secs: 86400 });
+    assert.equal((muted.alarm as Record<string, unknown>).is_muted, true);
+
+    const tested = await callTool("test_alarm", { alarm_id: "alm_01" });
+    assert.equal((tested.results as Array<Record<string, unknown>>)[0].channel, "email");
+
+    const events = await callTool("list_alarm_events", { alarm_id: "alm_01", limit: 25 });
+    assert.equal((events.events as Array<Record<string, unknown>>)[0].event_type, "test");
+
+    const deleted = await callTool("delete_alarm", { alarm_id: "alm_01" });
+    assert.equal(deleted.ok, true);
+
+    assert.deepEqual(
+      calls.map((c) => `${c.method} ${c.path}`),
+      [
+        "GET /alarms",
+        "POST /alarms",
+        "GET /alarms/alm_01",
+        "PATCH /alarms/alm_01",
+        "POST /alarms/alm_01/mute",
+        "POST /alarms/alm_01/test",
+        "GET /alarms/alm_01/events",
+        "DELETE /alarms/alm_01",
+      ],
+    );
+    assert.deepEqual(calls[0].query, { sandbox_id: "sbx_01", status: "ok" });
+    assert.deepEqual(calls[4].body, { duration_secs: 86400 });
+    assert.deepEqual(calls[6].query, { limit: 25 });
+    assert.equal(calls[7].responseType, "empty");
   });
 });
